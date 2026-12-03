@@ -62,6 +62,16 @@ def switcher_xml(dsk1_tbar="0"):
 </switcher_update>"""
 
 
+DDR_TIMECODE = (
+    '<timecode><ddr1 clip_seconds_elapsed="0" clip_seconds_remaining="16.8" file_duration="16.8" '
+    'play_speed="1" clip_framerate="29.97" clip_index="0" num_clips="1"/></timecode>'
+)
+MACROS = (
+    '<macros><systemfolder name="System Commands" identifier="f0"><macro name="DSK 1: Perform Take" '
+    'identifier="73a55266-eea1" isreadonly="true"/></systemfolder></macros>'
+)
+
+
 class ServerTools(unittest.TestCase):
     def setUp(self):
         self.sent: list[tuple[str, dict]] = []
@@ -69,6 +79,7 @@ class ServerTools(unittest.TestCase):
         self.dsk1_tbar = "0"
         self.take_toggles = True        # does main_dsk1_take really flip DSK1 on the "device"?
         self.unreachable = False
+        self.ddr1_playing = "false"
         self.machine_name = "STUDIO-A"
         self._orig_get = server._get
         self._orig_delay = server.READBACK_DELAY
@@ -95,6 +106,15 @@ class ServerTools(unittest.TestCase):
                 return switcher_xml(self.dsk1_tbar)
             if u.path == "/v1/dictionary" and q.get("key") == "switcher_ui_effects":
                 return EFFECTS
+            if u.path == "/v1/dictionary" and q.get("key") == "ddr_timecode":
+                return DDR_TIMECODE
+            if u.path == "/v1/dictionary" and q.get("key") == "shortcut_states":
+                return (f'<shortcuts><shortcut name="ddr1_play" value="{self.ddr1_playing}"/>'
+                        f'<shortcut name="ddr1_stop" value="{"false" if self.ddr1_playing == "true" else "true"}"/>'
+                        '<shortcut name="ddr1_loop_mode_toggle" value="true"/>'
+                        '<shortcut name="ddr1_autoplay_mode_toggle" value="false"/></shortcuts>')
+            if u.path == "/v1/dictionary" and q.get("key") == "macros_list":
+                return MACROS
             raise AssertionError(f"unexpected request {path}")
 
         server._get = fake_get
@@ -203,6 +223,22 @@ class ServerTools(unittest.TestCase):
         self.assertEqual(self.sent, [("main_dsk1_apply_zoom_to_comp", {"value": "false"})])
 
     # -- transition effects ------------------------------------------------------------
+    # -- DDR status and macros (observed on a Mini S and a Vizion, both 8-6) ---------------
+    def test_ddr_status_stopped_even_though_play_speed_is_one(self):
+        out = server._handle("get_ddr_status", {"ddr": 1})
+        self.assertIn("stopped", out)
+        self.assertIn("rate=1x", out)
+        self.assertIn("loop=on", out)
+        self.assertIn("autoplay=off", out)
+
+    def test_ddr_status_playing(self):
+        self.ddr1_playing = "true"
+        self.assertIn("playing", server._handle("get_ddr_status", {"ddr": 1}))
+
+    def test_macros_show_identifier(self):
+        out = server._handle("list_macros", {})
+        self.assertIn("DSK 1: Perform Take (id: 73a55266-eea1)", out)
+
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
         server._handle("set_transition_effect", {"effect": "cut"})

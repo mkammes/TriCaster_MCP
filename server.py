@@ -1256,7 +1256,7 @@ def _handle(name: str, args: dict) -> str:
     if name == "get_ddr_status":
         ddr = args["ddr"]
         xml = dictionary("ddr_timecode")
-        return _parse_ddr_status(xml, ddr)
+        return _parse_ddr_status(xml, ddr, _ddr_flags(ddr))
 
     if name.startswith("ddr_"):
         _check_index("ddr", args["ddr"], capabilities().get("switcher", {}).get("ddrs"))
@@ -1539,7 +1539,20 @@ def _parse_audio_state(mixer_xml: str, state_xml: str) -> str:
     return "\n".join(lines)
 
 
-def _parse_ddr_status(xml: str, ddr: int) -> str:
+def _ddr_flags(ddr: int) -> dict[str, str]:
+    """Play/loop/autoplay/playlist state for one DDR, from shortcut_states (empty if unavailable)."""
+    wanted = {
+        f"ddr{ddr}_play": "play", f"ddr{ddr}_stop": "stop", f"ddr{ddr}_loop_mode_toggle": "loop",
+        f"ddr{ddr}_autoplay_mode_toggle": "autoplay", f"ddr{ddr}_playlist_mode_toggle": "playlist",
+    }
+    try:
+        root = ET.fromstring(dictionary("shortcut_states"))
+    except ET.ParseError:
+        return {}
+    return {wanted[el.get("name")]: el.get("value", "") for el in root if el.get("name") in wanted}
+
+
+def _parse_ddr_status(xml: str, ddr: int, flags: dict[str, str] | None = None) -> str:
     """Parse ddr_timecode XML for a specific DDR.
 
     Real structure: <timecode><ddr1 clip_seconds_elapsed="0" clip_seconds_remaining="5" ... /></timecode>
@@ -1558,8 +1571,15 @@ def _parse_ddr_status(xml: str, ddr: int) -> str:
         clip_index = ddr_el.get("clip_index", "")
         framerate = ddr_el.get("clip_framerate", "")
 
-        playing = float(speed) != 0 if speed else False
-        state = "playing" if playing else "stopped"
+        # play_speed is the playback RATE (1 = normal), not whether the clip is running; a stopped
+        # DDR still reports speed 1. The real play state is the ddr{n}_play shortcut state.
+        flags = flags or {}
+        if flags.get("play") == "true":
+            state = "playing"
+        elif flags.get("play") == "false":
+            state = "stopped"
+        else:
+            state = "unknown (play state not reported)"
 
         def fmt_time(s: float) -> str:
             m, sec = divmod(int(s), 60)
@@ -1567,7 +1587,7 @@ def _parse_ddr_status(xml: str, ddr: int) -> str:
 
         lines = [
             f"=== DDR{ddr} Status ===",
-            f"  State:     {state} (speed={speed})",
+            f"  State:     {state} (rate={speed}x)",
             f"  Position:  {fmt_time(elapsed)} elapsed / {fmt_time(remaining)} remaining",
             f"  Duration:  {fmt_time(duration)}",
         ]
@@ -1575,6 +1595,10 @@ def _parse_ddr_status(xml: str, ddr: int) -> str:
             lines.append(f"  Playlist:  clip {clip_index} of {num_clips}")
         if framerate:
             lines.append(f"  Framerate: {framerate}")
+        modes = [f"{label}={'on' if flags[k] == 'true' else 'off'}"
+                 for k, label in (("loop", "loop"), ("autoplay", "autoplay"), ("playlist", "playlist")) if k in flags]
+        if modes:
+            lines.append("  Modes:     " + ", ".join(modes))
         return "\n".join(lines)
     except ET.ParseError:
         return xml
@@ -1616,7 +1640,7 @@ def _parse_macros(xml: str) -> str:
         macros = []
         for m in root.iter("macro"):
             macro_name = m.get("name", "")
-            macro_id = m.get("id", "")
+            macro_id = m.get("identifier") or m.get("id", "")  # real units use "identifier"
             macros.append(f"  {macro_name} (id: {macro_id})")
         if not macros:
             return "No macros found, or unexpected XML format.\n\nRaw:\n" + xml
