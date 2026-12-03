@@ -27,7 +27,8 @@ CAPS_TTL_SECONDS = 300
 FAIL_TTL_SECONDS = 30       # after a failed discovery, don't retry for this long
 STALE_MAX_SECONDS = 3600    # serve an old good discovery for up to this long while a refresh fails
 STEP_TIMEOUTS = {"product": 4, "switcher": 6, "shortcuts": 12}  # seconds per discovery request
-READBACK_DELAY = 0.8        # let a take settle before reading the state back
+READBACK_DELAY = 0.5        # poll interval while waiting for a take to show up in the state
+READBACK_TIMEOUT = 3.0  # give up waiting for a state change after this many seconds
 
 # Which TriCaster to talk to: TRICASTER_UNITS / TRICASTER_HOST, or what find_tricasters /
 # use_tricaster remembered. There is intentionally no built-in default address.
@@ -351,11 +352,16 @@ def _dsk_is_on(dsk: int) -> bool:
 
 def _dsk_readback(dsk: int, want_on: bool) -> str:
     """After a take (a toggle), confirm the layer really changed, so a retry is an informed one."""
-    time.sleep(READBACK_DELAY)
-    try:
-        now_on = _dsk_is_on(dsk)
-    except ValueError as e:
-        return f"Read-back: {e}"
+    # State lags the command by about a second on real units (seen on a Mini S), so poll briefly.
+    deadline = time.monotonic() + READBACK_TIMEOUT
+    while True:
+        time.sleep(READBACK_DELAY)
+        try:
+            now_on = _dsk_is_on(dsk)
+        except ValueError as e:
+            return f"Read-back: {e}"
+        if now_on == want_on or time.monotonic() >= deadline:
+            break
     if now_on == want_on:
         return f"Confirmed: DSK{dsk} is now {'on' if now_on else 'off'} air."
     return (
@@ -1151,7 +1157,11 @@ def _handle(name: str, args: dict) -> str:
             resp = _send("main_background_select_fade", "true")
             return f"Transition effect set to fade/dissolve. Response: {resp}"
         elif effect == "cut":
-            resp = _send("main_background_select_fade", "false")
+            # Verified on a Mini S (8-6): select_fade is a void shortcut that ignores its value, so
+            # sending "false" does nothing. Cut is the preset just before fade: select fade first (a
+            # known starting point), then step back one. Stepping back from cut stays on cut.
+            _send("main_background_select_fade")
+            resp = _send("main_background_select_prev")
             return f"Transition effect set to cut. Response: {resp}"
         else:
             # File-based effect: look it up in this unit's effect bin and select that preset

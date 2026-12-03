@@ -19,6 +19,7 @@ SHORTCUTS = """<shortcuts>
   <shortcut name="obscure_thing" undocumented="true"/>
   <shortcut name="main_background_select_index" shortcut_type="int"/>
   <shortcut name="main_background_select_fade" shortcut_type="void" state_type="bool"/>
+  <shortcut name="main_background_select_prev" shortcut_type="void"/>
   <shortcut name="framebuffer_flowics_scene"><shortcut_dictionary>
     <entry key="index" type="int"/><entry key="scene" type="string"/><entry key="scene_id" type="string"/>
   </shortcut_dictionary></shortcut>
@@ -72,6 +73,8 @@ class ServerTools(unittest.TestCase):
         self._orig_get = server._get
         self._orig_delay = server.READBACK_DELAY
         server.READBACK_DELAY = 0
+        self._orig_timeout = server.READBACK_TIMEOUT
+        server.READBACK_TIMEOUT = 0
 
         def fake_get(path, timeout=server.TIMEOUT):
             self.calls.append((path, timeout))
@@ -110,6 +113,7 @@ class ServerTools(unittest.TestCase):
     def tearDown(self):
         server._get = self._orig_get
         server.READBACK_DELAY = self._orig_delay
+        server.READBACK_TIMEOUT = self._orig_timeout
         server.registry = self._orig_registry
         server._caps_cache.clear()
 
@@ -199,6 +203,11 @@ class ServerTools(unittest.TestCase):
         self.assertEqual(self.sent, [("main_dsk1_apply_zoom_to_comp", {"value": "false"})])
 
     # -- transition effects ------------------------------------------------------------
+    def test_cut_selects_fade_then_steps_back(self):
+        # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
+        server._handle("set_transition_effect", {"effect": "cut"})
+        self.assertEqual(self.sent, [("main_background_select_fade", {}), ("main_background_select_prev", {})])
+
     def test_effect_selected_by_name_uses_one_based_file_effect_index(self):
         # observed on a real unit: select_index counts file effects only, from 1
         server._handle("set_transition_effect", {"effect": "flash"})
