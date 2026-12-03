@@ -575,6 +575,11 @@ def _resolve_effect(query: str, switcher: str = "main") -> tuple[int, str]:
     hits = [i for i, (p, l) in enumerate(zip(paths, labels)) if q in (p.lower(), l.lower(), l.lower() + ".trans")]
     hits = hits or [i for i, l in enumerate(labels) if q and q in l.lower()]
     if len(hits) == 1:
+        if paths[hits[0]].lower().endswith(".liveset"):
+            raise ValueError(
+                f"'{labels[hits[0]]}' is a LiveSet slot. Selecting it would switch this M/E into Effect mode "
+                "(loading LiveSets is not supported by this tool). Nothing was sent."
+            )
         return hits[0] + 1, labels[hits[0]]
     if not hits:
         raise ValueError(
@@ -1316,8 +1321,9 @@ def _handle(name: str, args: dict) -> str:
         return _use_tricaster(args.get("unit"))
 
     if name == "list_transition_effects":
-        labels = [_effect_label(p) for p in _file_effects(_me_prefix(args.get("me")))]
-        return "Transition effects: cut, fade" + "".join(f"\n  {i}. {l}" for i, l in enumerate(labels, 1))
+        paths = _file_effects(_me_prefix(args.get("me")))
+        names = [_effect_label(p) + (" (LiveSet: not selectable here)" if p.lower().endswith(".liveset") else "") for p in paths]
+        return "Transition effects: cut, fade" + "".join(f"\n  {i}. {n}" for i, n in enumerate(names, 1))
 
     if name == "get_system_info":
         return _get("/v1/version")

@@ -59,6 +59,7 @@ EFFECTS = """<switcher_ui_effects><switcher name="main"><effect_bin>
   <effect1 effect="cut" /><effect2 effect="fade" />
   <effect3 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Clouds.trans" />
   <effect4 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Flash.trans" />
+  <effect5 effect="C:/ProgramData/vizrt/Effects/LiveSets/VizAR/VizAR.liveset" />
 </effect_bin></switcher></switcher_ui_effects>"""
 
 
@@ -557,6 +558,17 @@ class ServerTools(unittest.TestCase):
         self.assertEqual(set(tool.inputSchema["required"]), {"me", "action"})
         self.assertEqual(tool.inputSchema["properties"]["action"]["enum"], ["start", "stop", "reset"])
         self.assertEqual(tool.inputSchema["properties"]["confirm"]["type"], "boolean")
+
+    def test_me_effect_selection_refuses_liveset_slots(self):
+        with self.assertRaisesRegex(ValueError, "LiveSet"):
+            server._handle("set_transition_effect", {"effect": "vizar", "me": 2})
+        self.assertEqual(self.sent, [])
+
+    def test_me_effect_list_labels_liveset_slots_and_keeps_numbering(self):
+        out = server._handle("list_transition_effects", {"me": 2})
+        self.assertIn("3. VizAR (LiveSet", out)
+        server._handle("set_transition_effect", {"effect": "flash", "me": 2})     # still slot 2 of the file effects
+        self.assertEqual(self.sent, [("v2_background_select_index", {"value": "2"})])
 
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
