@@ -450,6 +450,58 @@ class ServerTools(unittest.TestCase):
         for name in ("dsk_on", "dsk_off", "dsk_auto"):
             self.assertIn("me", tools[name].inputSchema["properties"], name)
 
+    # -- set_me_row and M/E state ---------------------------------------------------------
+    def test_set_me_row_sends_the_row_shortcut_and_reads_back(self):
+        self.states["v2_c_row_named_input"] = "DDR1"
+        out = server._handle("set_me_row", {"me": 2, "row": "c", "source": "ddr1"})
+        self.assertEqual(self.sent, [("v2_c_row_named_input", {"value": "ddr1"})])
+        self.assertIn("C row", out)
+        self.assertIn("Confirmed", out)
+
+    def test_set_me_row_rejects_bad_row_and_missing_or_bad_me(self):
+        for args in ({"me": 2, "row": "e", "source": "x"}, {"row": "a", "source": "x"}, {"me": 9, "row": "a", "source": "x"}):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    server._handle("set_me_row", args)
+        self.assertEqual(self.sent, [])
+
+    def test_set_me_row_in_effect_mode_says_it_assigns_a_layer(self):
+        self.me_effects[2] = self.LIVESET
+        self.states["v2_a_row_named_input"] = "INPUT1"
+        self.assertIn("assigns a layer", server._handle("set_me_row", {"me": 2, "row": "a", "source": "input1"}))
+
+    def test_set_me_row_schema(self):
+        tool = {t.name: t for t in asyncio.run(server.list_tools())}["set_me_row"]
+        self.assertEqual(set(tool.inputSchema["required"]), {"me", "row", "source"})
+        self.assertEqual(tool.inputSchema["properties"]["row"]["enum"], ["a", "b", "c", "d"])
+
+    def test_me_state_mix_mode(self):
+        self.states.update({"v2_a_row_named_input": "INPUT1", "v2_b_row_named_input": "INPUT2",
+                            "v2_dsk1_value": "0", "v2_dsk2_value": "1"})
+        out = server._handle("get_switcher_state", {"me": 2})
+        for expected in ("=== M/E 2 State ===", "Program (A): INPUT1", "Preview (B): INPUT2", "Mode: mix",
+                         "AI/R effect loaded: no", "KEY1: off", "KEY2: on"):
+            self.assertIn(expected, out)
+        self.assertNotIn("Calibration", out)
+        self.assertNotIn("C row", out)
+
+    def test_me_state_airr(self):
+        self.me_effects[2] = self.LIVESET
+        self.assertTrue(server._airr_loaded(2))
+        self.states.update({"v2_c_row_named_input": "DDR1", "v2_c_ai_calibration_state": "false"})
+        out = server._handle("get_switcher_state", {"me": 2})
+        for expected in ("Mode: effect", "AI/R effect loaded: yes", "C row: DDR1", "Calibration: not calibrating"):
+            self.assertIn(expected, out)
+
+    def test_airr_detection_ignores_other_livesets(self):
+        self.me_effects[2] = "C:/ProgramData/NewTek/Effects/LiveSets/Default/2 Layer.LiveSet"
+        self.assertFalse(server._airr_loaded(2))
+
+    def test_get_switcher_state_without_me_is_unchanged(self):
+        self.assertIn("=== Switcher State ===", server._handle("get_switcher_state", {}))
+        tools = {t.name: t for t in asyncio.run(server.list_tools())}
+        self.assertIn("me", tools["get_switcher_state"].inputSchema["properties"])
+
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
         server._handle("set_transition_effect", {"effect": "cut"})

@@ -399,16 +399,18 @@ def _dsk_readback(dsk: int, want_on: bool) -> str:
     )
 
 
-def _state_value(name: str) -> str | None:
-    """One shortcut_states lookup; None if the unit does not report that name."""
+def _all_states() -> dict[str, str]:
+    """Every shortcut_states entry as {name: value}; empty if the unit's answer cannot be parsed."""
     try:
         root = ET.fromstring(dictionary("shortcut_states"))
     except ET.ParseError:
-        return None
-    for el in root:
-        if el.get("name") == name:
-            return el.get("value", "")
-    return None
+        return {}
+    return {el.get("name"): el.get("value", "") for el in root if el.get("name")}
+
+
+def _state_value(name: str) -> str | None:
+    """One shortcut_states lookup; None if the unit does not report that name."""
+    return _all_states().get(name)
 
 
 def _row_readback(prefix: str, row: str, wanted: str) -> str:
@@ -471,6 +473,43 @@ def _refuse_in_effect_mode(me, what: str) -> None:
 def _main_only(args: dict, tool: str) -> None:
     if args.get("me") is not None:
         raise ValueError(f"{tool} is Main-only; M/Es have no fade to black. Nothing was sent.")
+
+
+def _airr_loaded(me: int) -> bool:
+    """True if M/E `me` has a Vizion AI/R effect as its background (its path contains 'VizAR')."""
+    return "vizar" in _me_effect(me).lower()
+
+
+def _me_state(me: int) -> str:
+    """Readable state of one M/E: rows, effect and mode, AI/R, KEYs."""
+    prefix = _me_prefix(me)
+    states = _all_states()
+    effect = _me_effect(me)
+    lines = [f"=== {_me_label(me)} State ==="]
+    for row, label in (("a", "Program (A)"), ("b", "Preview (B)")):
+        lines.append(f"{label}: {states.get(f'{prefix}_{row}_row_named_input') or '(not reported)'}")
+    for row in ("c", "d"):
+        value = states.get(f"{prefix}_{row}_row_named_input")
+        if value:
+            lines.append(f"{row.upper()} row: {value}")
+    lines.append(f"Effect: {effect or '(none)'}")
+    lines.append(f"Mode: {'effect' if _is_effect_mode(me) else 'mix'}")
+    airr = _airr_loaded(me)
+    lines.append(f"AI/R effect loaded: {'yes' if airr else 'no'}")
+    if airr:
+        cal = states.get(f"{prefix}_c_ai_calibration_state")
+        lines.append("Calibration: " + {"true": "calibrating", "false": "not calibrating"}.get(cal, "(not reported)"))
+    for key in range(1, 5):
+        raw = states.get(f"{prefix}_dsk{key}_value")
+        if raw is not None:
+            try:
+                lines.append(f"KEY{key}: {'on' if float(raw) >= 0.5 else 'off'}")
+            except ValueError:
+                lines.append(f"KEY{key}: (unreadable {raw!r})")
+    note = _live_note(me).strip()
+    if note:
+        lines.append(note)
+    return chr(10).join(lines)
 
 
 def _key_is_on(prefix: str, key: int) -> bool:
@@ -693,9 +732,10 @@ async def list_tools() -> list[Tool]:
             name="get_switcher_state",
             description=(
                 "Get the current switcher state: Program source, Preview source, "
-                "active effect/transition, and T-bar position."
+                "active effect/transition, and T-bar position. With `me`, shows that M/E instead: "
+                "A/B (and C/D) rows, effect and mode (mix or effect), AI/R status, and KEYs."
             ),
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema={"type": "object", "properties": {"me": ME_PROP}, "required": []},
         ),
         Tool(
             name="switch_program",
@@ -732,6 +772,23 @@ async def list_tools() -> list[Tool]:
                     "me": ME_PROP,
                 },
                 "required": ["source"],
+            },
+        ),
+        Tool(
+            name="set_me_row",
+            description=(
+                "Set the source on one row of an M/E: A (program), B (preview), C or D. C is the tracking "
+                "camera row for Vizion AI/R. Use switch_program / switch_preview with `me` for A/B. Rows "
+                "may be linked, so the result is read back and a mismatch is reported."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "me": ME_PROP,
+                    "row": {"type": "string", "enum": ["a", "b", "c", "d"], "description": "Which row"},
+                    "source": {"type": "string", "description": "Source name, e.g. 'input1', 'ddr1'"},
+                },
+                "required": ["me", "row", "source"],
             },
         ),
         Tool(
@@ -1279,6 +1336,8 @@ def _handle(name: str, args: dict) -> str:
 
     # ── Switcher ─────────────────────────────────────────────────────────
     if name == "get_switcher_state":
+        if args.get("me") is not None:
+            return _me_state(args["me"])
         xml = dictionary("switcher")
         return _parse_switcher_state(xml)
 
@@ -1339,6 +1398,19 @@ def _handle(name: str, args: dict) -> str:
             index, label = _resolve_effect(args["effect"], prefix if me is not None else "main")
             resp = _send(f"{prefix}_background_select_index", str(index))
             return f"Transition effect '{label}' selected{where} (preset {index}). Response: {resp}"
+
+    if name == "set_me_row":
+        me, row, source = args.get("me"), str(args.get("row", "")).lower(), args["source"]
+        if me is None:
+            raise ValueError("set_me_row needs an M/E number ('me'). Nothing was sent.")
+        if row not in ("a", "b", "c", "d"):
+            raise ValueError(f"Row must be a, b, c or d, not {args.get('row')!r}. Nothing was sent.")
+        prefix = _me_prefix(me)
+        resp = _send(f"{prefix}_{row}_row_named_input", source)
+        out = f"{_me_label(me)} {row.upper()} row set to '{source}'. Response: {resp}. " + _row_readback(prefix, row, source)
+        if _is_effect_mode(me):
+            out += " Note: this M/E is in Effect mode, so this assigns a layer of the effect (it is not a program/preview change)."
+        return out + _live_note(me)
 
     # ── DSK ──────────────────────────────────────────────────────────────
     if name in ("dsk_on", "dsk_off"):
