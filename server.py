@@ -9,22 +9,27 @@ import http.client
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode, quote
 import os
+import time
 import mcp.server.stdio
 from mcp.server import Server
 from mcp.types import Tool, TextContent
 
-TRICASTER_HOST = os.environ.get("TRICASTER_HOST", "10.10.13.162")
+import discovery
+
+TRICASTER_HOST = os.environ.get("TRICASTER_HOST", "10.10.13.128")
 TRICASTER_PORT = int(os.environ.get("TRICASTER_PORT", "80"))
 TIMEOUT = 5
+DISCOVERY_TIMEOUT = 20  # shortcuts_config is ~250 KB
+CAPS_TTL_SECONDS = 300
 
 
 # ---------------------------------------------------------------------------
 # Low-level HTTP helpers
 # ---------------------------------------------------------------------------
 
-def _get(path: str) -> str:
+def _get(path: str, timeout: float = TIMEOUT) -> str:
     """Send an HTTP GET to the TriCaster. Uses Connection: close to handle HTTP/1.0."""
-    conn = http.client.HTTPConnection(TRICASTER_HOST, TRICASTER_PORT, timeout=TIMEOUT)
+    conn = http.client.HTTPConnection(TRICASTER_HOST, TRICASTER_PORT, timeout=timeout)
     try:
         conn.request("GET", path, headers={"Connection": "close"})
         resp = conn.getresponse()
@@ -84,6 +89,151 @@ def datalink_get_all() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Capability discovery (cached) and shortcut validation
+# ---------------------------------------------------------------------------
+
+_caps_cache: dict = {"t": 0.0, "data": None}
+
+
+def capabilities(refresh: bool = False) -> dict:
+    """
+    What this particular TriCaster is and has. Cached for CAPS_TTL_SECONDS; only a
+    fully successful discovery is cached, so a transient failure is retried next call.
+
+    Keys: host, product ({tag: text}), switcher (see discovery.parse_switcher),
+    shortcuts ({name: Shortcut}), errors ([str]).
+    """
+    if (
+        not refresh
+        and _caps_cache["data"] is not None
+        and time.monotonic() - _caps_cache["t"] < CAPS_TTL_SECONDS
+    ):
+        return _caps_cache["data"]
+
+    caps: dict = {"host": TRICASTER_HOST, "errors": []}
+    steps = (
+        ("product", lambda: discovery.parse_version(_get("/v1/version", DISCOVERY_TIMEOUT))),
+        ("switcher", lambda: discovery.parse_switcher(_get("/v1/dictionary?key=switcher", DISCOVERY_TIMEOUT))),
+        (
+            "shortcuts",
+            lambda: discovery.parse_shortcuts_config(
+                _get("/v1/dictionary?key=shortcuts_config", DISCOVERY_TIMEOUT)
+            ),
+        ),
+    )
+    for key, fn in steps:
+        try:
+            caps[key] = fn()
+        except Exception as e:  # network or XML problems must not break control tools
+            caps["errors"].append(f"{key}: {e}")
+    if not caps["errors"]:
+        _caps_cache.update(t=time.monotonic(), data=caps)
+    return caps
+
+
+def _check_shortcut(name: str) -> str | None:
+    """Return an error message if `name` is not a shortcut on this unit, else None.
+    If discovery is unavailable we do not block: the TriCaster is the authority."""
+    known = capabilities().get("shortcuts")
+    if known is None or name in known:
+        return None
+    product = capabilities().get("product", {})
+    hints = discovery.suggest(name, known)
+    msg = (
+        f"'{name}' is not a shortcut on this TriCaster "
+        f"({product.get('product_name', 'unknown model')} {product.get('product_version', '')}). "
+    )
+    if hints:
+        msg += f"Did you mean: {', '.join(hints)}? "
+    return msg + "Nothing was sent."
+
+
+def _send(name: str, value: str | None = None, **kwargs) -> str:
+    """Validate a shortcut against the unit's own shortcut list, then send it."""
+    err = _check_shortcut(name)
+    if err:
+        raise ValueError(err)
+    declared = (capabilities().get("shortcuts") or {}).get(name)
+    if declared and declared.arguments and kwargs:
+        bad = [k for k in kwargs if k not in declared.arguments]
+        if bad:
+            raise ValueError(
+                f"'{name}' does not take {', '.join(bad)}. "
+                f"Its arguments are: {', '.join(declared.arguments)}. Nothing was sent."
+            )
+    return shortcut(name, value, **kwargs)
+
+
+def _present(**fields) -> dict:
+    """Drop arguments the caller did not supply."""
+    return {k: v for k, v in fields.items() if v is not None}
+
+
+def _exactly_one(label: str, **fields) -> None:
+    """Flowics addresses scenes/overlays/providers by name OR id; require one of the two."""
+    given = [k for k, v in fields.items() if v is not None]
+    if len(given) != 1:
+        raise ValueError(f"Provide exactly one of {' or '.join(fields)} for the {label}.")
+
+
+def _check_index(kind: str, n: int, available: list[str] | None) -> None:
+    """Reject e.g. ddr3 on a unit with two DDRs. `available` are names like ['DDR1','DDR2']."""
+    if available and f"{kind.upper()}{n}" not in available:
+        raise ValueError(
+            f"This TriCaster has {', '.join(available)}; {kind.upper()}{n} does not exist. "
+            f"Nothing was sent."
+        )
+
+
+def _dsk_is_on(dsk: int) -> bool:
+    """On-air state of main-switcher overlay `dsk` (1-based) from the switcher dictionary."""
+    root = ET.fromstring(dictionary("switcher"))
+    overlays = root.find("switcher_overlays")
+    slots = list(overlays) if overlays is not None else []
+    if not 1 <= dsk <= len(slots):
+        raise ValueError(f"DSK{dsk} not found: this switcher reports {len(slots)} DSK layers.")
+    tbar = slots[dsk - 1].find("tbar")
+    pos = float(tbar.get("position", "0")) if tbar is not None else 0.0
+    if pos <= 0.0:
+        return False
+    if pos >= 1.0:
+        return True
+    raise ValueError(f"DSK{dsk} is mid-transition (T-bar at {pos:.0%}); try again in a moment.")
+
+
+def _describe_capabilities(caps: dict) -> str:
+    prod = caps.get("product", {})
+    sw = caps.get("switcher", {})
+    sc = caps.get("shortcuts", {})
+    lines = [
+        f"=== {prod.get('product_name', 'TriCaster')} ({prod.get('product_model', '?')}) ===",
+        f"Host: {caps['host']}   Software: {prod.get('product_version', '?')} "
+        f"(build {prod.get('product_build_no', '?')})",
+        f"Session: {prod.get('session_name', '?')}  "
+        f"{prod.get('session_x_resolution', '?')}x{prod.get('session_y_resolution', '?')} "
+        f"@ {prod.get('session_frame_rate', '?')}  outputs: {prod.get('output_count', '?')}",
+    ]
+    if sw:
+        lines += [
+            f"Inputs ({len(sw['inputs'])}): {', '.join(sw['inputs']) or '-'}",
+            f"Buffers ({len(sw['buffers'])}): {', '.join(sw['buffers']) or '-'}",
+            f"DDRs: {', '.join(sw['ddrs']) or '-'}   GFX: {', '.join(sw['gfx']) or '-'}",
+            f"Virtual inputs: {', '.join(sw['virtual_inputs']) or '-'}",
+            f"DSK layers on main switcher: {sw['overlay_slots']}",
+        ]
+    if sc:
+        documented = sum(1 for v in sc.values() if not v.undocumented and not v.internal_only)
+        lines.append(
+            f"Shortcuts defined by this software: {len(sc)} "
+            f"({documented} documented, {len(sc) - documented} undocumented/internal). "
+            "Note: this is the software's catalog, not a list of installed hardware."
+        )
+    if caps["errors"]:
+        lines.append("Discovery problems: " + "; ".join(caps["errors"]))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # MCP Server setup
 # ---------------------------------------------------------------------------
 
@@ -98,6 +248,37 @@ async def list_tools() -> list[Tool]:
             name="get_system_info",
             description="Get TriCaster model, version, session name, and resolution.",
             inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        Tool(
+            name="get_capabilities",
+            description=(
+                "Identify this TriCaster and what it has: model, software version, session, "
+                "input/DDR/GFX/DSK counts, and how many shortcuts its software defines. "
+                "Cached for 5 minutes; pass refresh=true after a session or software change."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "refresh": {"type": "boolean", "description": "Re-query the unit instead of using the cache"}
+                },
+                "required": [],
+            },
+        ),
+        Tool(
+            name="list_shortcuts",
+            description=(
+                "Search the shortcuts this TriCaster's software defines (read live from the unit, "
+                "so it reflects its software version). Returns name, value type and description."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contains": {"type": "string", "description": "Substring to match in the shortcut name, e.g. 'main_dsk1' or 'macro'"},
+                    "include_undocumented": {"type": "boolean", "description": "Also list undocumented/internal shortcuts (default false)"},
+                    "limit": {"type": "integer", "description": "Max results (default 50)"},
+                },
+                "required": [],
+            },
         ),
         Tool(
             name="get_tally",
@@ -201,8 +382,8 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "dsk": {
                         "type": "integer",
-                        "description": "DSK number (1 or 2)",
-                        "enum": [1, 2],
+                        "description": "DSK number (1-based; see get_capabilities for how many this unit has)",
+                        "minimum": 1,
                     }
                 },
                 "required": ["dsk"],
@@ -216,8 +397,8 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "dsk": {
                         "type": "integer",
-                        "description": "DSK number (1 or 2)",
-                        "enum": [1, 2],
+                        "description": "DSK number (1-based; see get_capabilities for how many this unit has)",
+                        "minimum": 1,
                     }
                 },
                 "required": ["dsk"],
@@ -229,7 +410,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "dsk": {"type": "integer", "description": "DSK number (1 or 2)", "enum": [1, 2]}
+                    "dsk": {"type": "integer", "description": "DSK number (1-based; see get_capabilities for how many this unit has)", "minimum": 1}
                 },
                 "required": ["dsk"],
             },
@@ -377,7 +558,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "ddr": {"type": "integer", "description": "DDR number (1 or 2)", "enum": [1, 2]}
+                    "ddr": {"type": "integer", "description": "DDR number (1-based; see get_capabilities for how many this unit has)", "minimum": 1}
                 },
                 "required": ["ddr"],
             },
@@ -388,7 +569,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "ddr": {"type": "integer", "description": "DDR number (1 or 2)", "enum": [1, 2]}
+                    "ddr": {"type": "integer", "description": "DDR number (1-based; see get_capabilities for how many this unit has)", "minimum": 1}
                 },
                 "required": ["ddr"],
             },
@@ -399,7 +580,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "ddr": {"type": "integer", "description": "DDR number (1 or 2)", "enum": [1, 2]}
+                    "ddr": {"type": "integer", "description": "DDR number (1-based; see get_capabilities for how many this unit has)", "minimum": 1}
                 },
                 "required": ["ddr"],
             },
@@ -410,7 +591,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "ddr": {"type": "integer", "description": "DDR number (1 or 2)", "enum": [1, 2]},
+                    "ddr": {"type": "integer", "description": "DDR number (1-based; see get_capabilities for how many this unit has)", "minimum": 1},
                     "enabled": {"type": "boolean", "description": "True to enable loop, False to disable"},
                 },
                 "required": ["ddr", "enabled"],
@@ -422,7 +603,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "ddr": {"type": "integer", "description": "DDR number (1 or 2)", "enum": [1, 2]},
+                    "ddr": {"type": "integer", "description": "DDR number (1-based; see get_capabilities for how many this unit has)", "minimum": 1},
                     "enabled": {"type": "boolean", "description": "True to enable autoplay, False to disable"},
                 },
                 "required": ["ddr", "enabled"],
@@ -466,18 +647,122 @@ async def list_tools() -> list[Tool]:
             },
         ),
 
+        # ── Flowics graphics buffers (software 8-6) ───────────────────────
+        Tool(
+            name="flowics_set_scene",
+            description=(
+                "Put a Flowics scene on air on a Flowics graphics buffer. Give the scene by "
+                "name or by id. Only on software that has Flowics support (8-6)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "description": "Flowics graphics buffer index"},
+                    "scene": {"type": "string", "description": "Scene name"},
+                    "scene_id": {"type": "string", "description": "Scene id (use instead of name)"},
+                },
+                "required": ["index"],
+            },
+        ),
+        Tool(
+            name="flowics_set_text",
+            description="Set the value of a Flowics text control on an overlay (overlay by name or id).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "description": "Flowics graphics buffer index"},
+                    "overlay": {"type": "string", "description": "Overlay name"},
+                    "overlay_id": {"type": "string", "description": "Overlay id (use instead of name)"},
+                    "control": {"type": "string", "description": "Text control name"},
+                    "value": {"type": "string", "description": "Text to set"},
+                },
+                "required": ["index", "control", "value"],
+            },
+        ),
+        Tool(
+            name="flowics_overlay",
+            description=(
+                "Transition a Flowics overlay's visibility (overlay by name or id). "
+                "`transition` is passed through to the TriCaster as-is."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "description": "Flowics graphics buffer index"},
+                    "overlay": {"type": "string", "description": "Overlay name"},
+                    "overlay_id": {"type": "string", "description": "Overlay id (use instead of name)"},
+                    "transition": {"type": "string", "description": "Transition to perform, e.g. 'in' or 'out'"},
+                },
+                "required": ["index", "transition"],
+            },
+        ),
+        Tool(
+            name="flowics_take_all_out",
+            description="Transition every Flowics overlay out on a Flowics graphics buffer.",
+            inputSchema={
+                "type": "object",
+                "properties": {"index": {"type": "integer", "description": "Flowics graphics buffer index"}},
+                "required": ["index"],
+            },
+        ),
+
+        # ── Layer Z position / apply-to-comp (software 8-6) ───────────────
+        Tool(
+            name="set_layer_z",
+            description=(
+                "Set (or nudge) a layer's position on the Z axis. `target` is a layer prefix such as "
+                "'main_dsk1', 'v1_dsk2', 'main_a', 'previz_b'. Use list_shortcuts with "
+                "contains='position_z' to see the valid targets on this unit."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Layer prefix, e.g. 'main_dsk1'"},
+                    "value": {"type": "number", "description": "Z position, or the amount to move by if relative"},
+                    "relative": {"type": "boolean", "description": "Translate by value instead of setting it (default false)"},
+                },
+                "required": ["target", "value"],
+            },
+        ),
+        Tool(
+            name="apply_layer_to_comp",
+            description=(
+                "Turn on/off applying one aspect of a layer to the composition: crop, position, "
+                "rotation, tbar or zoom. `target` is a layer prefix such as 'main_dsk1' or 'v1_dsk2'."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Layer prefix, e.g. 'main_dsk1'"},
+                    "aspect": {"type": "string", "enum": ["crop", "position", "rotation", "tbar", "zoom"]},
+                    "enabled": {"type": "boolean", "description": "Default true"},
+                },
+                "required": ["target", "aspect"],
+            },
+        ),
+
         # ── Raw / advanced ────────────────────────────────────────────────
         Tool(
             name="send_shortcut",
             description=(
                 "Send any raw shortcut command to the TriCaster. "
-                "Use this for advanced/custom control not covered by other tools."
+                "Use this for advanced/custom control not covered by other tools. "
+                "The name is checked against this unit's own shortcut list first (see list_shortcuts)."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Shortcut name, e.g. 'main_background_auto'"},
                     "value": {"type": "string", "description": "Optional value for the shortcut"},
+                    "params": {
+                        "type": "object",
+                        "description": (
+                            "Extra named arguments for shortcuts that take several (see list_shortcuts "
+                            "'args'), e.g. {\"index\": 1, \"overlay\": \"Lower third\"}. Use `value` for the "
+                            "shortcut's value."
+                        ),
+                    },
+                    "force": {"type": "boolean", "description": "Send even if the name is not in this unit's shortcut list (default false)"},
                 },
                 "required": ["name"],
             },
@@ -524,6 +809,8 @@ async def list_tools() -> list[Tool]:
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         result = _handle(name, arguments)
+    except ValueError as e:  # validation failures: nothing was sent
+        result = str(e)
     except Exception as e:
         result = f"Error communicating with TriCaster: {e}"
     return [TextContent(type="text", text=result)]
@@ -533,6 +820,28 @@ def _handle(name: str, args: dict) -> str:
     # ── System info ─────────────────────────────────────────────────────
     if name == "get_system_info":
         return _get("/v1/version")
+
+    if name == "get_capabilities":
+        return _describe_capabilities(capabilities(refresh=bool(args.get("refresh"))))
+
+    if name == "list_shortcuts":
+        known = capabilities().get("shortcuts")
+        if known is None:
+            return "Could not read shortcuts_config from the TriCaster: " + "; ".join(capabilities()["errors"])
+        needle = args.get("contains", "").lower()
+        show_all = bool(args.get("include_undocumented"))
+        limit = int(args.get("limit", 50))
+        hits = [
+            v for k, v in sorted(known.items())
+            if needle in k.lower() and (show_all or not (v.undocumented or v.internal_only))
+        ]
+        rows = []
+        for v in hits[:limit]:
+            extra = f" args={v.arguments}" if v.arguments else ""
+            flag = " [undocumented]" if v.undocumented else ""
+            rows.append(f"{v.name}  (value={v.shortcut_type or '-'}, state={v.state_type or '-'}){flag}{extra}  {v.description}".rstrip())
+        more = f"\n... {len(hits) - limit} more; narrow with 'contains'." if len(hits) > limit else ""
+        return f"{len(hits)} matching shortcut(s)\n" + "\n".join(rows) + more
 
     if name == "get_tally":
         xml = dictionary("tally")
@@ -550,62 +859,60 @@ def _handle(name: str, args: dict) -> str:
 
     if name == "switch_program":
         source = args["source"]
-        resp = shortcut("main_a_row_named_input", source)
+        resp = _send("main_a_row_named_input", source)
         return f"Program cut to '{source}'. Response: {resp}"
 
     if name == "switch_preview":
         source = args["source"]
-        resp = shortcut("main_b_row_named_input", source)
+        resp = _send("main_b_row_named_input", source)
         return f"Preview set to '{source}'. Response: {resp}"
 
     if name == "auto_transition":
-        resp = shortcut("main_background_auto")
+        resp = _send("main_background_auto")
         return f"Auto transition executed. Response: {resp}"
 
     if name == "cut_transition":
-        resp = shortcut("main_background_cut")
+        resp = _send("main_background_take")
         return f"Cut transition executed. Response: {resp}"
 
     if name == "set_transition_effect":
         effect = args["effect"].lower()
         if effect in ("fade", "dissolve"):
-            resp = shortcut("main_background_select_fade", "true")
+            resp = _send("main_background_select_fade", "true")
             return f"Transition effect set to fade/dissolve. Response: {resp}"
         elif effect == "cut":
-            resp = shortcut("main_background_select_fade", "false")
+            resp = _send("main_background_select_fade", "false")
             return f"Transition effect set to cut. Response: {resp}"
         else:
             # Try selecting by effect path/name for file-based effects
-            resp = shortcut("main_background_effect_select", args["effect"])
+            resp = _send("main_background_effect_select", args["effect"])
             return f"Transition effect '{args['effect']}' selected. Response: {resp}"
 
     # ── DSK ──────────────────────────────────────────────────────────────
-    if name == "dsk_on":
+    if name in ("dsk_on", "dsk_off"):
         dsk = args["dsk"]
-        resp = shortcut(f"main_dsk{dsk}_on")
-        return f"DSK{dsk} brought on air. Response: {resp}"
-
-    if name == "dsk_off":
-        dsk = args["dsk"]
-        resp = shortcut(f"main_dsk{dsk}_off")
-        return f"DSK{dsk} taken off air. Response: {resp}"
+        want_on = name == "dsk_on"
+        if _dsk_is_on(dsk) == want_on:
+            return f"DSK{dsk} is already {'on' if want_on else 'off'} air. Nothing sent."
+        resp = _send(f"main_dsk{dsk}_take")
+        return f"DSK{dsk} {'brought on' if want_on else 'taken off'} air. Response: {resp}"
 
     if name == "dsk_auto":
         dsk = args["dsk"]
-        resp = shortcut(f"main_dsk{dsk}_auto")
+        resp = _send(f"main_dsk{dsk}_auto")
         return f"DSK{dsk} auto transition. Response: {resp}"
 
     # ── Recording ────────────────────────────────────────────────────────
     if name == "start_record":
         recorder = args.get("recorder", 1)
         shortcut_name = "record_toggle" if recorder == 1 else f"record{recorder}_toggle"
-        resp = shortcut(shortcut_name, "1")
+        resp = _send(shortcut_name, "1")
         return f"Recorder {recorder} start sent. Response: {resp}"
 
     if name == "stop_record":
         recorder = args.get("recorder", 1)
         shortcut_name = "record_toggle" if recorder == 1 else f"record{recorder}_toggle"
-        resp = shortcut(shortcut_name, "0")
+        resp = _send(shortcut_name, "0")
         return f"Recorder {recorder} stop sent. Response: {resp}"
 
     if name == "get_record_state":
@@ -615,11 +922,11 @@ def _handle(name: str, args: dict) -> str:
 
     # ── Streaming ────────────────────────────────────────────────────────
     if name == "start_stream":
-        resp = shortcut("streaming_toggle", "1")
+        resp = _send("streaming_toggle", "1")
         return f"Stream start sent. Response: {resp}"
 
     if name == "stop_stream":
-        resp = shortcut("streaming_toggle", "0")
+        resp = _send("streaming_toggle", "0")
         return f"Stream stop sent. Response: {resp}"
 
     if name == "get_stream_state":
@@ -627,11 +934,11 @@ def _handle(name: str, args: dict) -> str:
 
     # ── Fade to Black ────────────────────────────────────────────────────
     if name == "fade_to_black":
-        resp = shortcut("main_ftb_auto")
+        resp = _send("main_ftb_auto")
         return f"Fade to black executed. Response: {resp}"
 
     if name == "take_to_black":
-        resp = shortcut("main_ftb_take")
+        resp = _send("main_ftb_take")
         return f"Take to black executed. Response: {resp}"
 
     # ── Audio mixer ──────────────────────────────────────────────────────
@@ -643,14 +950,14 @@ def _handle(name: str, args: dict) -> str:
     if name == "set_audio_mute":
         channel = args["channel"]
         mute_val = "true" if args["mute"] else "false"
-        resp = shortcut(f"{channel}_mute", mute_val)
+        resp = _send(f"{channel}_mute", mute_val)
         state = "muted" if args["mute"] else "unmuted"
         return f"Channel '{channel}' {state}. Response: {resp}"
 
     if name == "set_audio_volume":
         channel = args["channel"]
         volume = args["volume"]
-        resp = shortcut(f"{channel}_volume", str(volume))
+        resp = _send(f"{channel}_volume", str(volume))
         return f"Channel '{channel}' volume set to {volume}. Response: {resp}"
 
     # ── DDR ──────────────────────────────────────────────────────────────
@@ -659,27 +966,30 @@ def _handle(name: str, args: dict) -> str:
         xml = dictionary("ddr_timecode")
         return _parse_ddr_status(xml, ddr)
 
+    if name.startswith("ddr_"):
+        _check_index("ddr", args["ddr"], capabilities().get("switcher", {}).get("ddrs"))
+
     if name == "ddr_play":
         ddr = args["ddr"]
-        resp = shortcut(f"ddr{ddr}_play")
+        resp = _send(f"ddr{ddr}_play")
         return f"DDR{ddr} play. Response: {resp}"
 
     if name == "ddr_stop":
         ddr = args["ddr"]
-        resp = shortcut(f"ddr{ddr}_stop")
+        resp = _send(f"ddr{ddr}_stop")
         return f"DDR{ddr} stop. Response: {resp}"
 
     if name == "ddr_set_loop":
         ddr = args["ddr"]
         val = "true" if args["enabled"] else "false"
-        resp = shortcut(f"ddr{ddr}_loop_mode_toggle", val)
+        resp = _send(f"ddr{ddr}_loop_mode_toggle", val)
         state = "enabled" if args["enabled"] else "disabled"
         return f"DDR{ddr} loop {state}. Response: {resp}"
 
     if name == "ddr_set_autoplay":
         ddr = args["ddr"]
         val = "true" if args["enabled"] else "false"
-        resp = shortcut(f"ddr{ddr}_autoplay_mode_toggle", val)
+        resp = _send(f"ddr{ddr}_autoplay_mode_toggle", val)
         state = "enabled" if args["enabled"] else "disabled"
         return f"DDR{ddr} autoplay {state}. Response: {resp}"
 
@@ -700,11 +1010,53 @@ def _handle(name: str, args: dict) -> str:
         resp = trigger("macro", macro_name)
         return f"Macro '{macro_name}' triggered. Response: {resp}"
 
+    # ── Flowics (8-6) ────────────────────────────────────────────────────
+    if name == "flowics_set_scene":
+        _exactly_one("scene", scene=args.get("scene"), scene_id=args.get("scene_id"))
+        resp = _send("framebuffer_flowics_scene", None, index=args["index"],
+                     **_present(scene=args.get("scene"), scene_id=args.get("scene_id")))
+        return f"Flowics scene set on buffer {args['index']}. Response: {resp}"
+
+    if name == "flowics_set_text":
+        _exactly_one("overlay", overlay=args.get("overlay"), overlay_id=args.get("overlay_id"))
+        resp = _send("framebuffer_flowics_set_text", args["value"], index=args["index"],
+                     control=args["control"],
+                     **_present(overlay=args.get("overlay"), overlay_id=args.get("overlay_id")))
+        return f"Flowics text '{args['control']}' set. Response: {resp}"
+
+    if name == "flowics_overlay":
+        _exactly_one("overlay", overlay=args.get("overlay"), overlay_id=args.get("overlay_id"))
+        resp = _send("framebuffer_flowics_overlay", None, index=args["index"],
+                     transition=args["transition"],
+                     **_present(overlay=args.get("overlay"), overlay_id=args.get("overlay_id")))
+        return f"Flowics overlay transition '{args['transition']}' sent. Response: {resp}"
+
+    if name == "flowics_take_all_out":
+        resp = _send("framebuffer_flowics_take_all_out", None, index=args["index"])
+        return f"Flowics overlays taken out on buffer {args['index']}. Response: {resp}"
+
+    # ── Layer Z / apply-to-comp (8-6) ────────────────────────────────────
+    if name == "set_layer_z":
+        suffix = "_position_z_delta_value" if args.get("relative") else "_position_z"
+        resp = _send(f"{args['target']}{suffix}", str(args["value"]))
+        verb = "moved by" if args.get("relative") else "set to"
+        return f"Layer '{args['target']}' Z {verb} {args['value']}. Response: {resp}"
+
+    if name == "apply_layer_to_comp":
+        on = args.get("enabled", True)
+        resp = _send(f"{args['target']}_apply_{args['aspect']}_to_comp", "true" if on else "false")
+        return f"Layer '{args['target']}' apply-{args['aspect']}-to-comp {'on' if on else 'off'}. Response: {resp}"
+
     # ── Raw / advanced ───────────────────────────────────────────────────
     if name == "send_shortcut":
         sc_name = args["name"]
         value = args.get("value")
-        resp = shortcut(sc_name, value)
+        extra = args.get("params") or {}
+        reserved = {"name", "value"} & set(extra)
+        if reserved:
+            raise ValueError(f"params cannot contain {', '.join(sorted(reserved))}; use the top-level fields.")
+        extra = {k: v for k, v in extra.items()}
+        resp = shortcut(sc_name, value, **extra) if args.get("force") else _send(sc_name, value, **extra)
         return f"Shortcut '{sc_name}' sent. Response: {resp}"
 
     if name == "get_dictionary":

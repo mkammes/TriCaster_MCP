@@ -360,6 +360,8 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `get_system_info` | TriCaster model, version, session name, resolution, and frame rate |
 | `get_tally` | Shows which sources are currently on Program and Preview |
 | `list_sources` | List all available source names with their friendly labels (e.g. `input1 (INPUT 1)`) |
+| `get_capabilities` | Identify the unit: model, software version/build, session, and how many inputs, DDRs, GFX and DSK layers it has |
+| `list_shortcuts` | Search the shortcuts this unit's software defines (read live, so it reflects the installed version), with value types, arguments and descriptions |
 | **Switcher** | |
 | `get_switcher_state` | Program source, Preview source, active effect, T-bar position, input labels, and overlay sources |
 | `switch_program` | Cut directly to a new Program source (goes to air immediately) |
@@ -370,14 +372,20 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `fade_to_black` | Fade the program output to black; call again to fade back up |
 | `take_to_black` | Instantly cut the program output to black |
 | **DSK** | |
-| `dsk_on` / `dsk_off` / `dsk_auto` | Bring DSK 1 or 2 on air, take it off, or auto-transition it |
+| `dsk_on` / `dsk_off` / `dsk_auto` | Bring a DSK layer on air, take it off (checks its current state first), or auto-transition it |
+| **Flowics graphics (software 8-6)** | |
+| `flowics_set_scene` / `flowics_set_text` | Put a Flowics scene on air, or set a text control on an overlay (name or id) |
+| `flowics_overlay` / `flowics_take_all_out` | Transition one overlay, or take every overlay out, on a Flowics graphics buffer |
+| **Layer positioning (software 8-6)** | |
+| `set_layer_z` | Set or nudge a layer's Z position (e.g. target `main_dsk1`, `v1_dsk2`, `main_a`) |
+| `apply_layer_to_comp` | Turn apply-to-comp on/off for a layer's crop, position, rotation, tbar or zoom |
 | **Audio** | |
 | `get_audio_state` | Mute status and volume level for every audio channel (master, inputs, DDRs, aux, phones) |
 | `set_audio_mute` | Mute or unmute an audio channel |
 | `set_audio_volume` | Set the volume/gain of an audio channel (0 = unity gain) |
 | **DDR (media players)** | |
 | `get_ddr_status` | Playback state, elapsed/remaining time, duration, playlist position, and frame rate for a DDR |
-| `ddr_play` / `ddr_stop` | Start or stop playback on DDR media player 1 or 2 |
+| `ddr_play` / `ddr_stop` | Start or stop playback on a DDR media player (the unit's own DDR count is checked) |
 | `ddr_set_loop` | Enable or disable loop mode on a DDR |
 | `ddr_set_autoplay` | Enable or disable autoplay mode on a DDR |
 | **Recording & Streaming** | |
@@ -393,7 +401,7 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `get_dictionary` | Read any TriCaster state dictionary by key (returns raw XML) |
 | `get_datalink` | Get all current DataLink key/value pairs (live data fields like scores, lower-thirds) |
 | `set_datalink` | Set a DataLink key to a value (e.g. update a score or lower-third text) |
-| `send_shortcut` | Send any raw shortcut command to the TriCaster |
+| `send_shortcut` | Send any shortcut. The name is checked against the unit's own list first (with "did you mean" hints); `params` carries extra named arguments and `force` skips the check |
 
 ### Audio channel names
 
@@ -422,3 +430,5 @@ Use `list_sources` to see all sources your TriCaster actually exposes. Typical n
 - No third-party HTTP library required — the only external dependency is `mcp`
 - The server runs as a local subprocess launched by Claude Desktop over stdio — no ports are opened on your computer
 - TriCaster IP and port are read from `TRICASTER_HOST` / `TRICASTER_PORT` environment variables, with fallback to the values hardcoded in `server.py`
+- On first use the server asks the TriCaster what it is (`/v1/version`, the `switcher` dictionary and `shortcuts_config`) and caches the answer for 5 minutes, so one server works across models and software versions. Every shortcut is validated against that list before it is sent. `shortcuts_config` is the software's catalog, not a list of installed hardware, so input/DDR/DSK counts come from the `switcher` dictionary.
+- Offline tests (no TriCaster needed): `python -m unittest discover -s tests`
