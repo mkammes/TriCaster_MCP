@@ -112,15 +112,17 @@ This creates a folder called `TriCaster_MCP` containing all the server files. Yo
 
 ---
 
-## Step 3 — Set your TriCaster's IP address
+## Step 3 — Tell the server which TriCaster to use
 
-You need to tell the server where your TriCaster is on the network. There are two ways to do this:
+A TriCaster can't announce its own address, so the server needs to be told once. There is **no built-in default address** — it will never guess. Pick whichever option suits you:
 
-### Option A — Environment variable (recommended)
+### Option A — Let Claude find it (no configuration)
 
-Set the `TRICASTER_HOST` environment variable in your Claude Desktop config (see Step 5). This keeps your IP out of the source code and makes it easy to change without editing files.
+Skip this step. After setup (Steps 4–6), ask Claude to *"find the TriCasters on my network"* (the `find_tricasters` tool), then *"use the Mini S"* (the `use_tricaster` tool). The units it finds, and the one you choose, are remembered across restarts in `~/.tricaster_mcp.json`. This also works well when you have more than one TriCaster: say *"switch to the TC2"* any time.
 
-Add an `"env"` section to the tricaster entry in `claude_desktop_config.json`:
+### Option B — One TriCaster, set in the config
+
+Add an `"env"` section to the tricaster entry in `claude_desktop_config.json` (see Step 5):
 
 ```json
 "tricaster": {
@@ -132,18 +134,18 @@ Add an `"env"` section to the tricaster entry in `claude_desktop_config.json`:
 }
 ```
 
-You can also set `TRICASTER_PORT` the same way if your TriCaster isn't on port 80.
+`TRICASTER_PORT` is also supported if your TriCaster isn't on port 80. You can find a TriCaster's IP address in its network settings, or by checking your router's connected devices list.
 
-### Option B — Edit server.py directly
+### Option C — Several named TriCasters
 
-1. Find the folder where you cloned the project (e.g. `Documents/TriCaster_MCP`)
-2. Open the file `server.py` in a text editor. On macOS you can right-click it and choose **Open With → TextEdit**. On Windows, right-click and choose **Open With → Notepad**.
-3. Near the very top of the file, find this line:
-   ```python
-   TRICASTER_HOST = os.environ.get("TRICASTER_HOST", "192.168.1.94")
-   ```
-4. Replace the fallback IP address with the IP address of your TriCaster. You can find the TriCaster's IP address in its network settings on the TriCaster itself, or by checking your router's connected devices list.
-5. Save the file.
+```json
+"env": {
+  "TRICASTER_UNITS": "mini=192.168.1.94,tc2=192.168.1.95",
+  "TRICASTER_DEFAULT": "mini"
+}
+```
+
+Switch between them with `use_tricaster`. If you list several units and don't set `TRICASTER_DEFAULT`, the server refuses to send anything until you pick one — control commands change what is on air, so it won't choose for you.
 
 ---
 
@@ -340,7 +342,7 @@ If Claude responds with real data from your TriCaster, everything is working.
 - Make sure the JSON is valid (no missing commas or mismatched brackets) — you can paste it into [jsonlint.com](https://jsonlint.com) to check
 
 **Claude says "connection error" or "could not reach TriCaster":**
-- Verify your TriCaster's IP address is correct in `server.py`
+- Ask Claude to run `use_tricaster` (lists the known units and which is selected) or `find_tricasters` (scans your network). Check the address with `get_capabilities`
 - Make sure your computer and TriCaster are on the same network
 - Try opening `http://YOUR_TRICASTER_IP/` in a web browser — you should see the TriCaster LivePanel interface if the API is accessible
 
@@ -361,6 +363,8 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `get_tally` | Shows which sources are currently on Program and Preview |
 | `list_sources` | List all available source names with their friendly labels (e.g. `input1 (INPUT 1)`) |
 | `get_capabilities` | Identify the unit: model, software version/build, session, and how many inputs, DDRs, GFX and DSK layers it has |
+| `find_tricasters` | Scan the local network (or a given subnet) for TriCasters and list name, address, model, version and session |
+| `use_tricaster` | Choose which TriCaster the other tools control, by name or address; with no argument lists the known units |
 | `list_shortcuts` | Search the shortcuts this unit's software defines (read live, so it reflects the installed version), with value types, arguments and descriptions |
 | **Switcher** | |
 | `get_switcher_state` | Program source, Preview source, active effect, T-bar position, input labels, and overlay sources |
@@ -368,7 +372,8 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `switch_preview` | Arm a new source on Preview without going to air |
 | `auto_transition` | Perform an Auto transition, taking Preview to Program using the current effect |
 | `cut_transition` | Perform an instant Cut, swapping Program and Preview |
-| `set_transition_effect` | Change the active transition effect — use `"fade"` or `"dissolve"` for dissolve, `"cut"` for cut, or a full effect file path for file-based effects |
+| `set_transition_effect` | Change the active transition effect — `"fade"`/`"dissolve"`, `"cut"`, or the name of a file-based effect from the unit's effect bin (e.g. `"Flash"`) |
+| `list_transition_effects` | List the effects in the unit's effect bin |
 | `fade_to_black` | Fade the program output to black; call again to fade back up |
 | `take_to_black` | Instantly cut the program output to black |
 | **DSK** | |
@@ -389,7 +394,7 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `ddr_set_loop` | Enable or disable loop mode on a DDR |
 | `ddr_set_autoplay` | Enable or disable autoplay mode on a DDR |
 | **Recording & Streaming** | |
-| `start_record` / `stop_record` | Start or stop recording; optional `recorder` number for multi-recorder systems (default: 1) |
+| `start_record` / `stop_record` | Start or stop recording (starts every enabled recorder row; the TriCaster has a single record control, so only `recorder` 1 is accepted) |
 | `get_record_state` | Check whether recording is currently active |
 | `start_stream` / `stop_stream` | Start or stop streaming |
 | `get_stream_state` | Check whether streaming is currently active |
@@ -429,6 +434,6 @@ Use `list_sources` to see all sources your TriCaster actually exposes. Typical n
 - Communicates over HTTP/1.0 using Python's stdlib `http.client` with `Connection: close`
 - No third-party HTTP library required — the only external dependency is `mcp`
 - The server runs as a local subprocess launched by Claude Desktop over stdio — no ports are opened on your computer
-- TriCaster IP and port are read from `TRICASTER_HOST` / `TRICASTER_PORT` environment variables, with fallback to the values hardcoded in `server.py`
+- The TriCaster to control comes from `TRICASTER_UNITS` / `TRICASTER_HOST` / `TRICASTER_PORT`, or from `find_tricasters` / `use_tricaster` (remembered in `~/.tricaster_mcp.json`, overridable with `TRICASTER_STATE_FILE`). There is no hardcoded address. `find_tricasters` only probes `GET /v1/version` on port 80, and refuses ranges larger than a /22
 - On first use the server asks the TriCaster what it is (`/v1/version`, the `switcher` dictionary and `shortcuts_config`) and caches the answer for 5 minutes, so one server works across models and software versions. Every shortcut is validated against that list before it is sent. `shortcuts_config` is the software's catalog, not a list of installed hardware, so input/DDR/DSK counts come from the `switcher` dictionary.
 - Offline tests (no TriCaster needed): `python -m unittest discover -s tests`

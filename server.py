@@ -8,19 +8,27 @@ Reference: Vizrt Automation, Integration & Control User Guide v8-5
 import http.client
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode, quote
+import ipaddress
 import os
+import re
+import socket
 import time
+from pathlib import Path
 import mcp.server.stdio
 from mcp.server import Server
 from mcp.types import Tool, TextContent
 
 import discovery
+import units
 
-TRICASTER_HOST = os.environ.get("TRICASTER_HOST", "10.10.13.128")
-TRICASTER_PORT = int(os.environ.get("TRICASTER_PORT", "80"))
 TIMEOUT = 5
 DISCOVERY_TIMEOUT = 20  # shortcuts_config is ~250 KB
 CAPS_TTL_SECONDS = 300
+
+# Which TriCaster to talk to: TRICASTER_UNITS / TRICASTER_HOST, or what find_tricasters /
+# use_tricaster remembered. There is intentionally no built-in default address.
+STATE_FILE = Path(os.environ.get("TRICASTER_STATE_FILE") or Path.home() / ".tricaster_mcp.json")
+registry = units.Registry(state_file=STATE_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +37,7 @@ CAPS_TTL_SECONDS = 300
 
 def _get(path: str, timeout: float = TIMEOUT) -> str:
     """Send an HTTP GET to the TriCaster. Uses Connection: close to handle HTTP/1.0."""
-    conn = http.client.HTTPConnection(TRICASTER_HOST, TRICASTER_PORT, timeout=timeout)
+    conn = http.client.HTTPConnection(*registry.target(), timeout=timeout)
     try:
         conn.request("GET", path, headers={"Connection": "close"})
         resp = conn.getresponse()
@@ -41,7 +49,7 @@ def _get(path: str, timeout: float = TIMEOUT) -> str:
 
 def _post(path: str, body: str) -> str:
     """Send an HTTP POST (XML shortcut) to the TriCaster."""
-    conn = http.client.HTTPConnection(TRICASTER_HOST, TRICASTER_PORT, timeout=TIMEOUT)
+    conn = http.client.HTTPConnection(*registry.target(), timeout=TIMEOUT)
     try:
         encoded = body.encode("utf-8")
         headers = {
@@ -89,28 +97,95 @@ def datalink_get_all() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Finding and selecting TriCasters
+# ---------------------------------------------------------------------------
+
+def _probe(host: str, port: int = 80, timeout: float = 1.5) -> dict | None:
+    """Ask host:port who it is via /v1/version. None unless it identifies as a TriCaster."""
+    try:
+        socket.create_connection((host, port), timeout=min(timeout, 0.6)).close()
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("GET", "/v1/version", headers={"Connection": "close"})
+            body = conn.getresponse().read().decode("utf-8", errors="replace")
+        finally:
+            conn.close()
+        info = discovery.parse_version(body)
+    except (OSError, ET.ParseError, http.client.HTTPException):
+        return None
+    if "product_model" not in info:
+        return None
+    return {"host": host, "port": port, **info}
+
+
+def _unit_label(info: dict) -> str:
+    return info.get("machine_name") or info.get("product_name") or "tricaster"
+
+
+def _find_tricasters(subnet: str | None) -> str:
+    nets = [ipaddress.ip_network(subnet, strict=False)] if subnet else units.local_networks()
+    if not nets:
+        raise ValueError("Could not work out this computer's network; pass subnet, e.g. '10.10.13.0/24'.")
+    found = units.scan(units.hosts_in(nets), lambda h: _probe(h))
+    scanned = ", ".join(str(n) for n in nets)
+    if not found:
+        return f"Scanned {scanned}: no TriCaster answered on port 80."
+    rows = []
+    for info in found:
+        name, host, port = registry.resolve(info["host"])
+        if name is None:
+            name = registry.add(_unit_label(info), host, port)
+        rows.append(
+            f"{'*' if name == registry.active else ' '} {name:<22} {host:<15} "
+            f"{info.get('product_name', '?')} {info.get('product_version', '?')}  "
+            f"session: {info.get('session_name', '?')}"
+        )
+    registry.save()
+    return (
+        f"Scanned {scanned}: {len(found)} TriCaster(s) found (* = selected)\n" + "\n".join(rows)
+        + "\n\nUse use_tricaster with a name to select one."
+    )
+
+
+def _use_tricaster(ref: str | None) -> str:
+    if not ref:
+        return registry.describe()
+    name, host, port = registry.resolve(ref)
+    info = _probe(host, port, timeout=TIMEOUT)
+    if info is None:
+        raise ValueError(f"No TriCaster answered at {units._fmt(host, port)}. Selection unchanged.")
+    if name is None:
+        name = registry.add(_unit_label(info), host, port)
+    registry.select(name)
+    return (
+        f"Selected '{name}' at {units._fmt(host, port)}: {info.get('product_name', '?')} "
+        f"{info.get('product_version', '?')}, session '{info.get('session_name', '?')}'.\n\n"
+        + registry.describe()
+    )
+
+
+# ---------------------------------------------------------------------------
 # Capability discovery (cached) and shortcut validation
 # ---------------------------------------------------------------------------
 
-_caps_cache: dict = {"t": 0.0, "data": None}
+_caps_cache: dict[tuple[str, int], dict] = {}  # (host, port) -> {"t": monotonic, "data": caps}
 
 
 def capabilities(refresh: bool = False) -> dict:
     """
-    What this particular TriCaster is and has. Cached for CAPS_TTL_SECONDS; only a
+    What the selected TriCaster is and has. Cached per unit for CAPS_TTL_SECONDS; only a
     fully successful discovery is cached, so a transient failure is retried next call.
 
-    Keys: host, product ({tag: text}), switcher (see discovery.parse_switcher),
+    Keys: host, unit, product ({tag: text}), switcher (see discovery.parse_switcher),
     shortcuts ({name: Shortcut}), errors ([str]).
+    Raises units.NoUnitError (a ValueError) if no TriCaster is selected.
     """
-    if (
-        not refresh
-        and _caps_cache["data"] is not None
-        and time.monotonic() - _caps_cache["t"] < CAPS_TTL_SECONDS
-    ):
-        return _caps_cache["data"]
+    key = registry.target()
+    hit = _caps_cache.get(key)
+    if not refresh and hit and time.monotonic() - hit["t"] < CAPS_TTL_SECONDS:
+        return hit["data"]
 
-    caps: dict = {"host": TRICASTER_HOST, "errors": []}
+    caps: dict = {"host": units._fmt(*key), "unit": registry.active, "errors": []}
     steps = (
         ("product", lambda: discovery.parse_version(_get("/v1/version", DISCOVERY_TIMEOUT))),
         ("switcher", lambda: discovery.parse_switcher(_get("/v1/dictionary?key=switcher", DISCOVERY_TIMEOUT))),
@@ -121,13 +196,13 @@ def capabilities(refresh: bool = False) -> dict:
             ),
         ),
     )
-    for key, fn in steps:
+    for step, fn in steps:
         try:
-            caps[key] = fn()
+            caps[step] = fn()
         except Exception as e:  # network or XML problems must not break control tools
-            caps["errors"].append(f"{key}: {e}")
+            caps["errors"].append(f"{step}: {e}")
     if not caps["errors"]:
-        _caps_cache.update(t=time.monotonic(), data=caps)
+        _caps_cache[key] = {"t": time.monotonic(), "data": caps}
     return caps
 
 
@@ -201,13 +276,58 @@ def _dsk_is_on(dsk: int) -> bool:
     raise ValueError(f"DSK{dsk} is mid-transition (T-bar at {pos:.0%}); try again in a moment.")
 
 
+def _file_effects() -> list[str]:
+    """File-based effects in the main switcher's effect bin, in order (excludes cut and fade)."""
+    root = ET.fromstring(dictionary("switcher_ui_effects"))
+    main = next((sw for sw in root.iter("switcher") if sw.get("name") == "main"), None)
+    bin_ = main.find("effect_bin") if main is not None else None
+    if bin_ is None:
+        raise ValueError("This TriCaster did not report a transition effects bin.")
+    paths = [e.get("effect", "") for e in bin_]
+    return [p for p in paths if p and p.lower() not in ("cut", "fade")]
+
+
+def _effect_label(path: str) -> str:
+    return re.split(r"[\\/]", path)[-1].rsplit(".", 1)[0]
+
+
+def _resolve_effect(query: str) -> tuple[int, str]:
+    """Match a name/path against the effect bin -> (1-based index for select_index, label)."""
+    paths = _file_effects()
+    labels = [_effect_label(p) for p in paths]
+    q = query.strip().lower()
+    hits = [i for i, (p, l) in enumerate(zip(paths, labels)) if q in (p.lower(), l.lower(), l.lower() + ".trans")]
+    hits = hits or [i for i, l in enumerate(labels) if q and q in l.lower()]
+    if len(hits) == 1:
+        return hits[0] + 1, labels[hits[0]]
+    if not hits:
+        raise ValueError(
+            f"No transition effect matches '{query}'. Available: cut, fade, {', '.join(labels)}. Nothing was sent."
+        )
+    raise ValueError(
+        f"'{query}' matches several effects: {', '.join(labels[i] for i in hits)}. Be more specific. Nothing was sent."
+    )
+
+
+def _record_shortcut(recorder: int) -> str:
+    """Both TriCaster families expose a single record control, not one per recorder."""
+    if recorder != 1:
+        raise ValueError(
+            "This TriCaster has one record control, which starts every enabled recorder row; "
+            "individual recorders cannot be started separately. To choose which rows record, use "
+            "send_shortcut record_setting with params {setting: 'row_2_ischecked'} and value 'true'. "
+            "Nothing was sent."
+        )
+    return "record_toggle"
+
+
 def _describe_capabilities(caps: dict) -> str:
     prod = caps.get("product", {})
     sw = caps.get("switcher", {})
     sc = caps.get("shortcuts", {})
     lines = [
         f"=== {prod.get('product_name', 'TriCaster')} ({prod.get('product_model', '?')}) ===",
-        f"Host: {caps['host']}   Software: {prod.get('product_version', '?')} "
+        f"Unit: {caps.get('unit') or '-'}   Host: {caps['host']}   Software: {prod.get('product_version', '?')} "
         f"(build {prod.get('product_build_no', '?')})",
         f"Session: {prod.get('session_name', '?')}  "
         f"{prod.get('session_x_resolution', '?')}x{prod.get('session_y_resolution', '?')} "
@@ -247,6 +367,40 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="get_system_info",
             description="Get TriCaster model, version, session name, and resolution.",
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        Tool(
+            name="find_tricasters",
+            description=(
+                "Scan the local network for TriCasters and list what answers: name, address, model, "
+                "software version and session. Probes port 80 (/v1/version) on each address of this "
+                "computer's /24 networks, or of `subnet`. Found units are remembered; select one with "
+                "use_tricaster."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "subnet": {"type": "string", "description": "CIDR to scan, e.g. '10.10.13.0/24' (max /22). Default: this computer's own /24 networks."}
+                },
+                "required": [],
+            },
+        ),
+        Tool(
+            name="use_tricaster",
+            description=(
+                "Choose which TriCaster all other tools control, by remembered name or address "
+                "(e.g. 'tc2' or '10.10.13.128'). With no argument, lists the known units and which "
+                "is selected. The choice is remembered across restarts."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {"unit": {"type": "string", "description": "Unit name or host[:port]"}},
+                "required": [],
+            },
+        ),
+        Tool(
+            name="list_transition_effects",
+            description="List the transition effects in this unit's effect bin that set_transition_effect can select.",
             inputSchema={"type": "object", "properties": {}, "required": []},
         ),
         Tool(
@@ -357,16 +511,16 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="set_transition_effect",
             description=(
-                "Set the active transition effect on the main background switcher "
-                "(e.g. 'Cut', 'Dissolve', 'Wipe', or any effect name from the effects bin). "
-                "Use get_switcher_state to see available effects."
+                "Set the active transition effect on the main background switcher: 'cut', "
+                "'fade'/'dissolve', or the name of a file-based effect in this unit's effect bin "
+                "(e.g. 'Flash', 'Clouds'). Use list_transition_effects to see what is available."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "effect": {
                         "type": "string",
-                        "description": "Effect name, e.g. 'Dissolve', 'Wipe', 'Cut'",
+                        "description": "'cut', 'fade'/'dissolve', or an effect name from list_transition_effects",
                     }
                 },
                 "required": ["effect"],
@@ -419,7 +573,7 @@ async def list_tools() -> list[Tool]:
         # ── Recording ─────────────────────────────────────────────────────
         Tool(
             name="start_record",
-            description="Start recording. Optionally specify recorder number (default: 1).",
+            description="Start recording (starts every enabled recorder row; only recorder 1 is addressable).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -818,6 +972,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
 def _handle(name: str, args: dict) -> str:
     # ── System info ─────────────────────────────────────────────────────
+    if name == "find_tricasters":
+        return _find_tricasters(args.get("subnet"))
+
+    if name == "use_tricaster":
+        return _use_tricaster(args.get("unit"))
+
+    if name == "list_transition_effects":
+        labels = [_effect_label(p) for p in _file_effects()]
+        return "Transition effects: cut, fade" + "".join(f"\n  {i}. {l}" for i, l in enumerate(labels, 1))
+
     if name == "get_system_info":
         return _get("/v1/version")
 
@@ -884,9 +1048,10 @@ def _handle(name: str, args: dict) -> str:
             resp = _send("main_background_select_fade", "false")
             return f"Transition effect set to cut. Response: {resp}"
         else:
-            # Try selecting by effect path/name for file-based effects
-            resp = _send("main_background_effect_select", args["effect"])
-            return f"Transition effect '{args['effect']}' selected. Response: {resp}"
+            # File-based effect: look it up in this unit's effect bin and select that preset
+            index, label = _resolve_effect(args["effect"])
+            resp = _send("main_background_select_index", str(index))
+            return f"Transition effect '{label}' selected (preset {index}). Response: {resp}"
 
     # ── DSK ──────────────────────────────────────────────────────────────
     if name in ("dsk_on", "dsk_off"):
@@ -905,19 +1070,19 @@ def _handle(name: str, args: dict) -> str:
     # ── Recording ────────────────────────────────────────────────────────
     if name == "start_record":
         recorder = args.get("recorder", 1)
-        shortcut_name = "record_toggle" if recorder == 1 else f"record{recorder}_toggle"
+        shortcut_name = _record_shortcut(recorder)
         resp = _send(shortcut_name, "1")
         return f"Recorder {recorder} start sent. Response: {resp}"
 
     if name == "stop_record":
         recorder = args.get("recorder", 1)
-        shortcut_name = "record_toggle" if recorder == 1 else f"record{recorder}_toggle"
+        shortcut_name = _record_shortcut(recorder)
         resp = _send(shortcut_name, "0")
         return f"Recorder {recorder} stop sent. Response: {resp}"
 
     if name == "get_record_state":
         recorder = args.get("recorder", 1)
-        shortcut_name = "record_toggle" if recorder == 1 else f"record{recorder}_toggle"
+        shortcut_name = _record_shortcut(recorder)
         return _get_shortcut_state(shortcut_name, f"Recording (recorder {recorder})")
 
     # ── Streaming ────────────────────────────────────────────────────────
