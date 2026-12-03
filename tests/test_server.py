@@ -99,6 +99,9 @@ class ServerTools(unittest.TestCase):
         self.take_toggles = True        # does main_dsk1_take really flip DSK1 on the "device"?
         self.unreachable = False
         self.ddr1_playing = "false"
+        self.tally_unreadable = False
+        self.take_result = None        # None = toggle; "0.5" = mid-transition afterwards; "DELETE" = state disappears
+        self.fade_works = True         # does select_index 0 / select_prev change the modelled fade state?
         self.states: dict[str, str] = {}                 # extra shortcut_states entries (name -> value)
         self.tally: dict[str, tuple[bool, bool]] = {}    # tally name -> (on_pgm, on_prev)
         self.me_effects: dict[int, str] = {}             # M/E number -> background effect path
@@ -130,7 +133,19 @@ class ServerTools(unittest.TestCase):
                     self.states[sent_name.replace("stop_calibration", "calibration_state")] = "false"
                 if sent_name.startswith("v") and sent_name.endswith("_take") and self.take_toggles:
                     key = sent_name[:-len("_take")] + "_value"          # an M/E KEY toggles on take
-                    self.states[key] = "0" if self.states.get(key) == "1" else "1"
+                    if self.take_result == "DELETE":
+                        self.states.pop(key, None)
+                    elif self.take_result is not None:
+                        self.states[key] = self.take_result
+                    else:
+                        self.states[key] = "0" if self.states.get(key) == "1" else "1"
+                if self.fade_works and sent_name.endswith("_background_select_index"):
+                    pfx = sent_name[:-len("_background_select_index")]
+                    self.states[pfx + "_background_select_fade"] = "true" if q.get("value") == "0" else "false"
+                if self.fade_works and sent_name.endswith("_background_select_prev"):
+                    pfx = sent_name[:-len("_background_select_prev")]
+                    if self.states.get(pfx + "_background_select_fade") == "true":
+                        self.states[pfx + "_background_select_fade"] = "false"
                 return "Shortcut executed"
             if u.path == "/v1/dictionary" and q.get("key") == "switcher":
                 return switcher_xml(self.dsk1_tbar, self.me_effects)
@@ -148,6 +163,8 @@ class ServerTools(unittest.TestCase):
                 base.update(self.states)
                 return "<shortcuts>" + "".join(f'<shortcut name="{k}" value="{v}"/>' for k, v in base.items()) + "</shortcuts>"
             if u.path == "/v1/dictionary" and q.get("key") == "tally":
+                if self.tally_unreadable:
+                    raise OSError("tally unreachable")
                 return "<tally>" + "".join(
                     f'<input name="{n}" on_pgm="{str(p).lower()}" on_prev="{str(v).lower()}"/>'
                     for n, (p, v) in self.tally.items()) + "</tally>"
@@ -575,6 +592,52 @@ class ServerTools(unittest.TestCase):
         server._handle("set_transition_effect", {"effect": "dissolve", "me": 2})
         self.assertEqual(self.sent, [("main_background_select_index", {"value": "0"}),
                                      ("v2_background_select_index", {"value": "0"})])
+
+    # -- fixes from the whole-branch review -------------------------------------------------
+    def test_key_readback_after_a_sent_take_never_says_nothing_was_sent(self):
+        for result in ("0.5", "DELETE"):
+            with self.subTest(result=result):
+                self.sent.clear()
+                self.states["v2_dsk1_value"] = "0"
+                self.take_result = result
+                out = server._handle("dsk_on", {"dsk": 1, "me": 2})
+                self.assertEqual(self.sent, [("v2_dsk1_take", {})])
+                self.assertNotIn("Nothing was sent", out)
+                self.assertIn("WAS sent", out)
+
+    def test_unreadable_tally_is_not_treated_as_off_air(self):
+        self.me_effects[2] = self.LIVESET
+        self.tally_unreadable = True
+        with self.assertRaisesRegex(ValueError, "tally"):
+            server._handle("ai_calibration", {"me": 2, "action": "start"})
+        self.assertEqual(self.sent, [])
+        self.assertIn("could not read the tally", server._handle("switch_program", {"source": "input1", "me": 2}))
+        server._handle("ai_calibration", {"me": 2, "action": "start", "confirm": True})
+        self.assertEqual(self.sent[-1], ("v2_c_ai_start_calibration", {}))
+
+    def test_ai_reset_on_air_names_both_hazards_before_sending(self):
+        self.me_effects[2] = self.LIVESET
+        self.tally["v2"] = (True, False)
+        with self.assertRaises(ValueError) as ctx:
+            server._handle("ai_calibration", {"me": 2, "action": "reset"})
+        self.assertIn("training", str(ctx.exception))
+        self.assertIn("Main program", str(ctx.exception))
+        self.assertEqual(self.sent, [])
+
+    def test_fade_and_cut_are_read_back(self):
+        self.assertIn("Confirmed fade", server._handle("set_transition_effect", {"effect": "fade", "me": 2}))
+        self.assertIn("Confirmed cut", server._handle("set_transition_effect", {"effect": "cut", "me": 2}))
+
+    def test_cut_does_not_step_back_when_fade_was_not_confirmed(self):
+        self.fade_works = False
+        out = server._handle("set_transition_effect", {"effect": "cut", "me": 2})
+        self.assertEqual(self.sent, [("v2_background_select_index", {"value": "0"})])   # no select_prev
+        self.assertIn("WARNING", out)
+        self.assertIn("NOT sent", out)
+
+    def test_fade_warns_when_the_unit_does_not_report_fade(self):
+        self.fade_works = False
+        self.assertIn("WARNING", server._handle("set_transition_effect", {"effect": "fade"}))
 
     def test_cut_selects_fade_then_steps_back(self):
         # observed live (Mini S Main, Vizion M/E): select_index 0 selects fade from anywhere, and select_prev

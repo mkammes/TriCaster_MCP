@@ -433,19 +433,22 @@ def _row_readback(prefix: str, row: str, wanted: str) -> str:
     )
 
 
-def _feeds_main_program(me: int) -> bool:
-    """True if M/E `me` is on Main program per the tally. False if the tally cannot be read."""
+def _feeds_main_program(me: int) -> bool | None:
+    """True/False if M/E `me` is/is not on Main program per the tally; None if the tally cannot be read."""
     try:
         root = ET.fromstring(dictionary("tally"))
     except (ET.ParseError, OSError, ValueError):
-        return False
+        return None
     return any((c.get("name") or "").casefold() == f"v{me}" and c.get("on_pgm") == "true" for c in root)
 
 
 def _live_note(me) -> str:
-    if me is None or not _feeds_main_program(me):
+    if me is None:
         return ""
-    return f" Note: M/E {me} is on Main program, so this change is live."
+    feeds = _feeds_main_program(me)
+    if feeds is None:
+        return f" Note: could not read the tally, so it is unknown whether M/E {me} is on Main program."
+    return f" Note: M/E {me} is on Main program, so this change is live." if feeds else ""
 
 
 def _me_effect(me: int) -> str:
@@ -512,6 +515,17 @@ def _me_state(me: int) -> str:
     return chr(10).join(lines)
 
 
+def _await_fade(prefix: str, want: str) -> str | None:
+    """Poll `{prefix}_background_select_fade` until it reads `want` ('true'/'false') or time runs out.
+    Returns the last value read (None if the unit does not report it)."""
+    deadline = time.monotonic() + READBACK_TIMEOUT
+    while True:
+        time.sleep(READBACK_DELAY)
+        value = _state_value(f"{prefix}_background_select_fade")
+        if value == want or time.monotonic() >= deadline:
+            return value
+
+
 def _key_is_on(prefix: str, key: int) -> bool:
     """On-air state of KEY `key` on an M/E, from its `{prefix}_dsk{key}_value` state."""
     raw = _state_value(f"{prefix}_dsk{key}_value")
@@ -540,7 +554,11 @@ def _key_readback(prefix: str, key: int, want_on: bool) -> str:
             now_on = _key_is_on(prefix, key)
         except ValueError as e:
             if time.monotonic() >= deadline:
-                return f"Read-back: {e}"
+                reason = str(e).replace(" Nothing was sent.", "")
+                return (
+                    f"Read-back: could not confirm KEY{key} afterwards ({reason}). The take WAS sent and it is "
+                    "a toggle: check the output before sending anything else."
+                )
             continue
         if now_on == want_on or time.monotonic() >= deadline:
             break
@@ -1410,15 +1428,28 @@ def _handle(name: str, args: dict) -> str:
         where = "" if me is None else f" on {_me_label(me)}"
         if effect in ("fade", "dissolve"):
             resp = _send(f"{prefix}_background_select_index", "0")  # index 0 = fade; select_fade is a no-op from a file effect on a Vizion
-            return f"Transition effect set to fade/dissolve{where}. Response: {resp}"
+            seen = _await_fade(prefix, "true")
+            check = ("Confirmed fade selected." if seen == "true" else
+                     f"WARNING: the unit reports fade={seen!r} after selecting preset 0; check the effect before relying on it.")
+            return f"Transition effect set to fade/dissolve{where}. Response: {resp}. {check}"
         elif effect == "cut":
             # Verified live (Mini S Main, Vizion M/E): select_fade is void and ignores its value, so sending
             # "false" does nothing, and from a file effect it does nothing at all on a Vizion. select_index 0
             # selects fade from anywhere; cut is the preset just before fade, and stepping back from cut stays
             # on cut.
             _send(f"{prefix}_background_select_index", "0")
+            seen = _await_fade(prefix, "true")
+            if seen != "true":
+                return (
+                    f"WARNING: the unit reports fade={seen!r} after selecting preset 0, so the step back to cut was "
+                    f"NOT sent (from an unknown effect it could land on the wrong one). The effect{where} is now "
+                    "fade or unknown; check it."
+                )
             resp = _send(f"{prefix}_background_select_prev")
-            return f"Transition effect set to cut{where}. Response: {resp}"
+            seen = _await_fade(prefix, "false")
+            check = ("Confirmed cut selected." if seen == "false" else
+                     f"WARNING: the unit reports fade={seen!r} after stepping back; check the effect before relying on it.")
+            return f"Transition effect set to cut{where}. Response: {resp}. {check}"
         else:
             # File-based effect: look it up in this unit's effect bin and select that preset
             index, label = _resolve_effect(args["effect"], prefix if me is not None else "main")
@@ -1437,15 +1468,18 @@ def _handle(name: str, args: dict) -> str:
                 f"{_me_label(me)} has no Vizion AI/R effect loaded (its background effect is "
                 f"'{_me_effect(me) or 'none'}'), so there is nothing to calibrate. Nothing was sent."
             )
-        if action == "reset" and not confirm:
+        hazards = []
+        if action == "reset":
+            hazards.append("reset throws away the camera training, which must then be done again")
+        if action in ("start", "reset"):
+            on_air = _feeds_main_program(me)
+            if on_air:
+                hazards.append(f"{_me_label(me)} is on Main program, so this would show on air")
+            elif on_air is None:
+                hazards.append(f"the tally could not be read, so it is unknown whether {_me_label(me)} is on Main program")
+        if hazards and not confirm:
             raise ValueError(
-                "Reset throws away the camera training and it must be done again. Repeat with confirm=true "
-                "if you are sure. Nothing was sent."
-            )
-        if action in ("start", "reset") and not confirm and _feeds_main_program(me):
-            raise ValueError(
-                f"{_me_label(me)} is on Main program, so calibrating it would show on air. Repeat with "
-                "confirm=true if you are sure. Nothing was sent."
+                "Not sent: " + "; and ".join(hazards) + ". Repeat with confirm=true if you are sure. Nothing was sent."
             )
         resp = _send(f"{prefix}_c_ai_{action}_calibration")
         out = f"AI/R calibration {action} sent to {_me_label(me)}. Response: {resp}. "
