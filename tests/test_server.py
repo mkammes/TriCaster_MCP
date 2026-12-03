@@ -375,7 +375,7 @@ class ServerTools(unittest.TestCase):
 
     def test_cut_effect_on_me_uses_that_prefix(self):
         server._handle("set_transition_effect", {"effect": "cut", "me": 2})
-        self.assertEqual(self.sent, [("v2_background_select_fade", {}), ("v2_background_select_prev", {})])
+        self.assertEqual(self.sent, [("v2_background_select_index", {"value": "0"}), ("v2_background_select_prev", {})])
 
     def test_effect_by_name_uses_the_m_e_bin(self):
         server._handle("set_transition_effect", {"effect": "clouds", "me": 2})   # first file effect in v2's bin
@@ -570,10 +570,17 @@ class ServerTools(unittest.TestCase):
         server._handle("set_transition_effect", {"effect": "flash", "me": 2})     # still slot 2 of the file effects
         self.assertEqual(self.sent, [("v2_background_select_index", {"value": "2"})])
 
+    def test_fade_is_selected_with_index_zero_on_main_and_me(self):
+        server._handle("set_transition_effect", {"effect": "fade"})
+        server._handle("set_transition_effect", {"effect": "dissolve", "me": 2})
+        self.assertEqual(self.sent, [("main_background_select_index", {"value": "0"}),
+                                     ("v2_background_select_index", {"value": "0"})])
+
     def test_cut_selects_fade_then_steps_back(self):
-        # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
+        # observed live (Mini S Main, Vizion M/E): select_index 0 selects fade from anywhere, and select_prev
+        # from fade lands on cut. select_fade does nothing while a file effect is selected on the Vizion.
         server._handle("set_transition_effect", {"effect": "cut"})
-        self.assertEqual(self.sent, [("main_background_select_fade", {}), ("main_background_select_prev", {})])
+        self.assertEqual(self.sent, [("main_background_select_index", {"value": "0"}), ("main_background_select_prev", {})])
 
     def test_effect_selected_by_name_uses_one_based_file_effect_index(self):
         # observed on a real unit: select_index counts file effects only, from 1

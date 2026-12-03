@@ -1409,13 +1409,14 @@ def _handle(name: str, args: dict) -> str:
         _refuse_in_effect_mode(me, "choosing a transition effect")
         where = "" if me is None else f" on {_me_label(me)}"
         if effect in ("fade", "dissolve"):
-            resp = _send(f"{prefix}_background_select_fade", "true")
+            resp = _send(f"{prefix}_background_select_index", "0")  # index 0 = fade; select_fade is a no-op from a file effect on a Vizion
             return f"Transition effect set to fade/dissolve{where}. Response: {resp}"
         elif effect == "cut":
-            # Verified on a Mini S (8-6): select_fade is a void shortcut that ignores its value, so
-            # sending "false" does nothing. Cut is the preset just before fade: select fade first (a
-            # known starting point), then step back one. Stepping back from cut stays on cut.
-            _send(f"{prefix}_background_select_fade")
+            # Verified live (Mini S Main, Vizion M/E): select_fade is void and ignores its value, so sending
+            # "false" does nothing, and from a file effect it does nothing at all on a Vizion. select_index 0
+            # selects fade from anywhere; cut is the preset just before fade, and stepping back from cut stays
+            # on cut.
+            _send(f"{prefix}_background_select_index", "0")
             resp = _send(f"{prefix}_background_select_prev")
             return f"Transition effect set to cut{where}. Response: {resp}"
         else:
