@@ -369,7 +369,7 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `use_tricaster` | Choose which TriCaster the other tools control, by name or address; with no argument lists the known units |
 | `list_shortcuts` | Search the shortcuts this unit's software defines (read live, so it reflects the installed version), with value types, arguments and descriptions |
 | **Switcher** | |
-| `get_switcher_state` | Program source, Preview source, active effect, T-bar position, input labels, and overlay sources |
+| `get_switcher_state` | Program source, Preview source, active effect, T-bar position, input labels, and overlay sources. With `me`: that M/E's rows, mode, AI/R status and KEYs |
 | `switch_program` | Cut directly to a new Program source (goes to air immediately) |
 | `switch_preview` | Arm a new source on Preview without going to air |
 | `auto_transition` | Perform an Auto transition, taking Preview to Program using the current effect |
@@ -379,7 +379,10 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `fade_to_black` | Fade the program output to black; call again to fade back up |
 | `take_to_black` | Instantly cut the program output to black |
 | **DSK** | |
-| `dsk_on` / `dsk_off` / `dsk_auto` | Bring a DSK layer on air, take it off (checks its current state first), or auto-transition it |
+| `dsk_on` / `dsk_off` / `dsk_auto` | Bring a DSK layer on air, take it off (checks its current state first), or auto-transition it. With `me`, the KEYs of that M/E |
+| **M/Es and Vizion AI/R** | |
+| `set_me_row` | Set the source on row A, B, C or D of an M/E (C is the AI/R tracking camera) |
+| `ai_calibration` | Start, stop or reset Vizion AI/R camera training on an M/E (reset needs `confirm`) |
 | **Flowics graphics (software 8-6)** | |
 | `flowics_set_scene` / `flowics_set_text` | Put a Flowics scene on air, or set a text control on an overlay (name or id) |
 | `flowics_overlay` / `flowics_take_all_out` | Transition one overlay, or take every overlay out, on a Flowics graphics buffer |
@@ -429,6 +432,16 @@ Use `list_sources` to see all sources your TriCaster actually exposes. Typical n
 `black` — black/no source
 
 ---
+
+## M/Es and Vizion AI/R
+
+Most switcher tools take an optional `me` number (1 = M/E 1, which is V1). Leave it out and they control the main switcher exactly as before. `me` works on `switch_program`, `switch_preview` (the M/E's A and B rows), `auto_transition`, `cut_transition`, `set_transition_effect`, `list_transition_effects`, `dsk_on`/`dsk_off`/`dsk_auto` (the M/E's KEYs) and `get_switcher_state`. `fade_to_black` and `take_to_black` are Main-only. How many M/Es there are comes from the unit (Mini S: 4, Vizion and TC2: 8), and a number past that is rejected before anything is sent.
+
+- Responses say when the M/E you changed is currently on Main program, so the change is live. Row changes are read back and a mismatch is reported (rows can be linked in the TriCaster, and it accepts any source name).
+- An M/E whose background is a LiveSet is in **Effect mode**. It has no A to B transition, so `auto_transition`, `cut_transition` and `set_transition_effect` refuse it. `set_transition_effect` also refuses the LiveSet slots in an M/E's effect list; this server does not load LiveSets or change an M/E's mode.
+- Fade is selected with preset index 0 and cut by stepping back one from there (verified on a Mini S and a Vizion). On a Vizion the shortcut `select_fade` does nothing while a file effect is selected, which is why it is not used.
+- **Vizion AI/R:** `ai_calibration` works only on an M/E that has the AI/R effect loaded, and reads the calibration state back. `reset` throws the training away and needs `confirm=true`; `start`/`reset` on an M/E that is on Main program also need it. **Not available through the TriCaster's API:** Talent in Front, Remove Background, and setting insert opacity with the T-bar. Do those in the TriCaster's own UI. Whether an AI/R subscription is active cannot be read.
+- `set_layer_z` and `apply_layer_to_comp` already take any layer prefix, so the A/B inserts of an AI/R M/E can be positioned with targets like `v2_a`.
 
 ## Technical notes
 

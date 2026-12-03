@@ -1,6 +1,6 @@
 # M/E (mix/effect) support — design
 
-Status: awaiting approval. Nothing is built yet.
+Status: approved and built (branch me-support). Live results below.
 
 ## Intent
 Let the MCP drive a TriCaster's M/Es (virtual inputs V1..Vn), both live (cut/auto inside an M/E that
@@ -109,3 +109,23 @@ to cache, and the fake-device fixtures in tests.
   on a live M/E it would change what is on air. My call for now: not included.
 - Effect-mode: refuse auto/cut (my call) vs allow and let the unit decide.
 - V5..V8 on the Vizion/TC2: treat all V inputs as M/Es unless live checks show otherwise.
+
+## Verified live (2026-12-03)
+Vizion (V3, V5, V8 changed and restored; V1 on Main program and V2 AI/R only read) and Mini S (V4 changed and
+restored; Main was on Input 1). TC2 not touched.
+- V1..V8 on the Vizion all behave as full M/Es (rows, cut swaps A/B, KEYs). Mini S has V1..V4. The guide's
+  "up to four" is per model; the unit's own V list is the truth.
+- `v{n}_background_take` is a cut (swaps A and B); `v{n}_background_auto` swaps A/B after the transition.
+- Row set + read-back works on A, B and C; KEY take/auto with `_value` read-back works (KEY1, KEY2).
+- Fade/cut: `select_fade` is a no-op from a file effect on a Vizion M/E (the design's select_fade + select_prev
+  stepping would land on the previous effect). `select_index 0` selects fade from anywhere (Vizion M/E, Mini Main);
+  `select_prev` from fade is cut. Code changed to use that.
+- M/E effect bins mix `.trans` and `.liveset` slots (V2's slot 3 is `VizAR.liveset`; other M/Es end with
+  `4 Layer.liveset`). Selecting a LiveSet slot would switch the M/E into Effect mode, so it is refused and labelled.
+- `select_index` numbering matches the M/E's own bin (Flash was preset 3 on V3 and Mini V4).
+- `get_switcher_state(me=2)` on the AI/R M/E: mode effect, AI/R loaded, calibration state read (not calibrating).
+- Effect-mode refusal (auto/cut) and the "no AI/R effect" refusal verified without sending anything.
+- No row-link propagation was observed (no links were configured, so this is untested rather than disproved).
+Not verified: `ai_calibration` start/stop/reset on a real AI/R M/E (needs someone watching the Vizion, and
+reset must never be sent casually); Talent in Front / Remove Background / insert opacity remain UI-only as far as
+the shortcut list shows; TC2 behaviour; effect-slot numbering when a user has customised an M/E's bin.
