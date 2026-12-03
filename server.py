@@ -399,6 +399,53 @@ def _dsk_readback(dsk: int, want_on: bool) -> str:
     )
 
 
+def _state_value(name: str) -> str | None:
+    """One shortcut_states lookup; None if the unit does not report that name."""
+    try:
+        root = ET.fromstring(dictionary("shortcut_states"))
+    except ET.ParseError:
+        return None
+    for el in root:
+        if el.get("name") == name:
+            return el.get("value", "")
+    return None
+
+
+def _row_readback(prefix: str, row: str, wanted: str) -> str:
+    """After setting a row's source, confirm what the unit reports. Rows can be linked (colour groups),
+    and the unit accepts any source name, so a mismatch is reported rather than hidden."""
+    state_name = f"{prefix}_{row}_row_named_input"
+    deadline = time.monotonic() + READBACK_TIMEOUT
+    while True:
+        time.sleep(READBACK_DELAY)
+        value = _state_value(state_name)
+        if (value is not None and value.casefold() == wanted.casefold()) or time.monotonic() >= deadline:
+            break
+    if value is None:
+        return f"Read-back: {state_name} could not be read back from this unit."
+    if value.casefold() == wanted.casefold():
+        return f"Confirmed: {row.upper()} row is now {value}."
+    return (
+        f"WARNING: the unit reports {row.upper()} row as '{value}', not '{wanted}'. A linked row or a "
+        "misspelled source name may be the cause. Check before relying on it."
+    )
+
+
+def _feeds_main_program(me: int) -> bool:
+    """True if M/E `me` is on Main program per the tally. False if the tally cannot be read."""
+    try:
+        root = ET.fromstring(dictionary("tally"))
+    except (ET.ParseError, OSError, ValueError):
+        return False
+    return any((c.get("name") or "").casefold() == f"v{me}" and c.get("on_pgm") == "true" for c in root)
+
+
+def _live_note(me) -> str:
+    if me is None or not _feeds_main_program(me):
+        return ""
+    return f" Note: M/E {me} is on Main program, so this change is live."
+
+
 def _file_effects() -> list[str]:
     """File-based effects in the main switcher's effect bin, in order (excludes cut and fade)."""
     root = ET.fromstring(dictionary("switcher_ui_effects"))
@@ -586,7 +633,7 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="switch_program",
             description=(
-                "Cut directly to a new Program source (no transition). "
+                "Cut directly to a new Program source (no transition). With `me`, sets the A (program) row of that M/E instead of Main. "
                 "Use list_sources to see valid source names. "
                 "Common sources: input1–inputN, ddr1, ddr2, gfx1, gfx2, bfr1–bfrN, black."
             ),
@@ -596,7 +643,8 @@ async def list_tools() -> list[Tool]:
                     "source": {
                         "type": "string",
                         "description": "Source name, e.g. 'input1', 'ddr1', 'gfx1', 'black'",
-                    }
+                    },
+                    "me": ME_PROP,
                 },
                 "required": ["source"],
             },
@@ -604,7 +652,7 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="switch_preview",
             description=(
-                "Set the Preview row to a new source without going to air. "
+                "Set the Preview row to a new source without going to air. With `me`, sets the B (preview) row of that M/E instead of Main. "
                 "Use list_sources to see valid source names."
             ),
             inputSchema={
@@ -613,7 +661,8 @@ async def list_tools() -> list[Tool]:
                     "source": {
                         "type": "string",
                         "description": "Source name, e.g. 'input2', 'ddr1', 'gfx2'",
-                    }
+                    },
+                    "me": ME_PROP,
                 },
                 "required": ["source"],
             },
@@ -1163,14 +1212,22 @@ def _handle(name: str, args: dict) -> str:
         return _parse_switcher_state(xml)
 
     if name == "switch_program":
-        source = args["source"]
-        resp = _send("main_a_row_named_input", source)
-        return f"Program cut to '{source}'. Response: {resp}"
+        source, me = args["source"], args.get("me")
+        prefix = _me_prefix(me)
+        resp = _send(f"{prefix}_a_row_named_input", source)
+        if me is None:
+            return f"Program cut to '{source}'. Response: {resp}"
+        return (f"{_me_label(me)} program row set to '{source}'. Response: {resp}. "
+                + _row_readback(prefix, "a", source) + _live_note(me))
 
     if name == "switch_preview":
-        source = args["source"]
-        resp = _send("main_b_row_named_input", source)
-        return f"Preview set to '{source}'. Response: {resp}"
+        source, me = args["source"], args.get("me")
+        prefix = _me_prefix(me)
+        resp = _send(f"{prefix}_b_row_named_input", source)
+        if me is None:
+            return f"Preview set to '{source}'. Response: {resp}"
+        return (f"{_me_label(me)} preview row set to '{source}'. Response: {resp}. "
+                + _row_readback(prefix, "b", source) + _live_note(me))
 
     if name == "auto_transition":
         resp = _send("main_background_auto")

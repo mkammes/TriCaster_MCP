@@ -286,6 +286,51 @@ class ServerTools(unittest.TestCase):
         server._handle("switch_program", {"source": "input1"})
         self.assertEqual(self.sent, [("main_a_row_named_input", {"value": "input1"})])
 
+    # -- program / preview on an M/E ---------------------------------------------------
+    def test_switch_program_me_sends_v_prefix_and_confirms(self):
+        self.states["v2_a_row_named_input"] = "INPUT1"
+        out = server._handle("switch_program", {"source": "input1", "me": 2})
+        self.assertEqual(self.sent, [("v2_a_row_named_input", {"value": "input1"})])
+        self.assertIn("M/E 2", out)
+        self.assertIn("Confirmed", out)
+
+    def test_switch_preview_me_sends_b_row(self):
+        self.states["v2_b_row_named_input"] = "DDR1"
+        out = server._handle("switch_preview", {"source": "ddr1", "me": 2})
+        self.assertEqual(self.sent, [("v2_b_row_named_input", {"value": "ddr1"})])
+        self.assertIn("Confirmed", out)
+
+    def test_switch_program_bad_me_sends_nothing(self):
+        for bad in (0, True, "2", 9):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    server._handle("switch_program", {"source": "input1", "me": bad})
+        self.assertEqual(self.sent, [])
+
+    def test_row_readback_warns_when_unit_reports_something_else(self):
+        self.states["v2_a_row_named_input"] = "DDR1"      # a linked row, or a bad source name, moved it
+        out = server._handle("switch_program", {"source": "input1", "me": 2})
+        self.assertIn("WARNING", out)
+        self.assertIn("DDR1", out)
+
+    def test_row_readback_says_so_when_state_is_missing(self):
+        out = server._handle("switch_program", {"source": "input1", "me": 2})
+        self.assertIn("could not be read back", out)
+
+    def test_live_note_when_me_is_on_main_program(self):
+        self.states["v2_a_row_named_input"] = "INPUT1"
+        self.tally["v2"] = (True, False)
+        self.assertIn("live", server._handle("switch_program", {"source": "input1", "me": 2}))
+
+    def test_no_live_note_when_me_is_off_air(self):
+        self.states["v2_a_row_named_input"] = "INPUT1"
+        self.tally["v2"] = (False, True)
+        self.assertNotIn("live", server._handle("switch_program", {"source": "input1", "me": 2}))
+
+    def test_main_switch_does_no_readback_or_tally_lookup(self):
+        server._handle("switch_program", {"source": "input1"})
+        self.assertFalse([c for c, _ in self.calls if "shortcut_states" in c or "key=tally" in c])
+
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
         server._handle("set_transition_effect", {"effect": "cut"})
