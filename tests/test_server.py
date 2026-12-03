@@ -122,6 +122,10 @@ class ServerTools(unittest.TestCase):
                 self.sent.append((q.pop("name"), q))
                 if self.sent[-1][0] == "main_dsk1_take" and self.take_toggles:
                     self.dsk1_tbar = "0" if self.dsk1_tbar == "1" else "1"
+                sent_name = self.sent[-1][0]
+                if sent_name.startswith("v") and sent_name.endswith("_take") and self.take_toggles:
+                    key = sent_name[:-len("_take")] + "_value"          # an M/E KEY toggles on take
+                    self.states[key] = "0" if self.states.get(key) == "1" else "1"
                 return "Shortcut executed"
             if u.path == "/v1/dictionary" and q.get("key") == "switcher":
                 return switcher_xml(self.dsk1_tbar, self.me_effects)
@@ -392,6 +396,59 @@ class ServerTools(unittest.TestCase):
             self.assertIn("me", tools[name].inputSchema["properties"], name)
         for name in ("fade_to_black", "take_to_black"):
             self.assertNotIn("me", tools[name].inputSchema["properties"], name)
+
+    # -- KEYs on an M/E ----------------------------------------------------------------
+    def test_dsk_on_me_takes_the_v_key_and_confirms(self):
+        self.states["v2_dsk1_value"] = "0"
+        out = server._handle("dsk_on", {"dsk": 1, "me": 2})
+        self.assertEqual(self.sent, [("v2_dsk1_take", {})])
+        self.assertIn("KEY1", out)
+        self.assertIn("M/E 2", out)
+        self.assertIn("Confirmed", out)
+
+    def test_dsk_off_me_when_already_off_sends_nothing(self):
+        self.states["v2_dsk1_value"] = "0"
+        out = server._handle("dsk_off", {"dsk": 1, "me": 2})
+        self.assertIn("already off", out)
+        self.assertEqual(self.sent, [])
+
+    def test_dsk_on_me_when_already_on_sends_nothing(self):
+        self.states["v2_dsk1_value"] = "1"
+        out = server._handle("dsk_on", {"dsk": 1, "me": 2})
+        self.assertIn("already on", out)
+        self.assertEqual(self.sent, [])
+
+    def test_dsk_me_warns_when_the_take_did_not_change_it(self):
+        self.take_toggles = False
+        self.states["v2_dsk1_value"] = "1"
+        self.assertIn("WARNING", server._handle("dsk_off", {"dsk": 1, "me": 2}))
+
+    def test_dsk_me_refuses_when_state_is_missing_or_mid_transition(self):
+        with self.assertRaisesRegex(ValueError, "does not report"):
+            server._handle("dsk_on", {"dsk": 1, "me": 2})
+        self.states["v2_dsk1_value"] = "0.5"
+        with self.assertRaisesRegex(ValueError, "mid-transition"):
+            server._handle("dsk_on", {"dsk": 1, "me": 2})
+        self.assertEqual(self.sent, [])
+
+    def test_dsk_me_unknown_key_or_me_sends_nothing(self):
+        for args in ({"dsk": 9, "me": 2}, {"dsk": 1, "me": 9}, {"dsk": 0, "me": 2}):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    server._handle("dsk_on", args)
+        self.assertEqual(self.sent, [])
+
+    def test_dsk_auto_me_and_live_note(self):
+        self.tally["v2"] = (True, False)
+        out = server._handle("dsk_auto", {"dsk": 1, "me": 2})
+        self.assertEqual(self.sent, [("v2_dsk1_auto", {})])
+        self.assertIn("M/E 2", out)
+        self.assertIn("live", out)
+
+    def test_dsk_tools_advertise_me(self):
+        tools = {t.name: t for t in asyncio.run(server.list_tools())}
+        for name in ("dsk_on", "dsk_off", "dsk_auto"):
+            self.assertIn("me", tools[name].inputSchema["properties"], name)
 
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut

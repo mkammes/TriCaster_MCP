@@ -473,6 +473,46 @@ def _main_only(args: dict, tool: str) -> None:
         raise ValueError(f"{tool} is Main-only; M/Es have no fade to black. Nothing was sent.")
 
 
+def _key_is_on(prefix: str, key: int) -> bool:
+    """On-air state of KEY `key` on an M/E, from its `{prefix}_dsk{key}_value` state."""
+    raw = _state_value(f"{prefix}_dsk{key}_value")
+    if raw is None:
+        raise ValueError(
+            f"This unit does not report the state of {prefix} KEY{key}, so a take (a toggle) will not be "
+            "sent blind. Nothing was sent."
+        )
+    try:
+        pos = float(raw)
+    except ValueError:
+        raise ValueError(f"{prefix} KEY{key} reports an unreadable state {raw!r}. Nothing was sent.")
+    if pos <= 0.01:
+        return False
+    if pos >= 0.99:
+        return True
+    raise ValueError(f"KEY{key} is mid-transition (at {pos:.0%}); try again in a moment. Nothing was sent.")
+
+
+def _key_readback(prefix: str, key: int, want_on: bool) -> str:
+    """After a take (a toggle), confirm the KEY really changed, so a retry is an informed one."""
+    deadline = time.monotonic() + READBACK_TIMEOUT
+    while True:
+        time.sleep(READBACK_DELAY)
+        try:
+            now_on = _key_is_on(prefix, key)
+        except ValueError as e:
+            if time.monotonic() >= deadline:
+                return f"Read-back: {e}"
+            continue
+        if now_on == want_on or time.monotonic() >= deadline:
+            break
+    if now_on == want_on:
+        return f"Confirmed: KEY{key} is now {'on' if now_on else 'off'} air."
+    return (
+        f"WARNING: KEY{key} still reads {'on' if now_on else 'off'} air after the take. Check the output "
+        "before sending anything else; do not repeat the command blindly, it is a toggle."
+    )
+
+
 def _file_effects(switcher: str = "main") -> list[str]:
     """File-based effects in a switcher's effect bin ('main' or 'v1'..), in order (excludes cut and fade)."""
     root = ET.fromstring(dictionary("switcher_ui_effects"))
@@ -730,7 +770,7 @@ async def list_tools() -> list[Tool]:
         # ── DSK (downstream keyers) ────────────────────────────────────────
         Tool(
             name="dsk_on",
-            description="Bring a DSK (downstream keyer) layer on air.",
+            description="Bring a DSK (downstream keyer) layer on air. With `me`, brings KEY n of that M/E on air instead.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -738,14 +778,15 @@ async def list_tools() -> list[Tool]:
                         "type": "integer",
                         "description": "DSK number (1-based; see get_capabilities for how many this unit has)",
                         "minimum": 1,
-                    }
+                    },
+                    "me": ME_PROP,
                 },
                 "required": ["dsk"],
             },
         ),
         Tool(
             name="dsk_off",
-            description="Take a DSK (downstream keyer) layer off air.",
+            description="Take a DSK (downstream keyer) layer off air. With `me`, takes KEY n of that M/E off air instead.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -753,18 +794,20 @@ async def list_tools() -> list[Tool]:
                         "type": "integer",
                         "description": "DSK number (1-based; see get_capabilities for how many this unit has)",
                         "minimum": 1,
-                    }
+                    },
+                    "me": ME_PROP,
                 },
                 "required": ["dsk"],
             },
         ),
         Tool(
             name="dsk_auto",
-            description="Auto-transition a DSK layer on or off.",
+            description="Auto-transition a DSK layer on or off. With `me`, auto-transitions KEY n of that M/E instead.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "dsk": {"type": "integer", "description": "DSK number (1-based; see get_capabilities for how many this unit has)", "minimum": 1}
+                    "dsk": {"type": "integer", "description": "DSK number (1-based; see get_capabilities for how many this unit has)", "minimum": 1},
+                    "me": ME_PROP,
                 },
                 "required": ["dsk"],
             },
@@ -1301,6 +1344,21 @@ def _handle(name: str, args: dict) -> str:
     if name in ("dsk_on", "dsk_off"):
         dsk = args["dsk"]
         want_on = name == "dsk_on"
+        me = args.get("me")
+        if me is not None:
+            prefix = _me_prefix(me)
+            if dsk < 1:
+                raise ValueError("KEY numbers start at 1. Nothing was sent.")
+            err = _check_shortcut(f"{prefix}_dsk{dsk}_take")  # validate BEFORE reading state
+            if err:
+                raise ValueError(err)
+            if _key_is_on(prefix, dsk) == want_on:
+                return f"KEY{dsk} on {_me_label(me)} is already {'on' if want_on else 'off'} air. Nothing sent."
+            resp = _send(f"{prefix}_dsk{dsk}_take")
+            return (
+                f"KEY{dsk} on {_me_label(me)} {'brought on' if want_on else 'taken off'} air. Response: {resp}. "
+                + _key_readback(prefix, dsk, want_on) + _live_note(me)
+            )
         _check_dsk(dsk)
         err = _check_shortcut(f"main_dsk{dsk}_take")  # validate BEFORE reading state, so no gap before the take
         if err:
@@ -1315,6 +1373,13 @@ def _handle(name: str, args: dict) -> str:
 
     if name == "dsk_auto":
         dsk = args["dsk"]
+        me = args.get("me")
+        if me is not None:
+            prefix = _me_prefix(me)
+            if dsk < 1:
+                raise ValueError("KEY numbers start at 1. Nothing was sent.")
+            resp = _send(f"{prefix}_dsk{dsk}_auto")
+            return f"KEY{dsk} auto transition on {_me_label(me)}. Response: {resp}." + _live_note(me)
         _check_dsk(dsk)
         resp = _send(f"main_dsk{dsk}_auto")
         return f"DSK{dsk} auto transition. Response: {resp}"
