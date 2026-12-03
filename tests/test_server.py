@@ -123,6 +123,10 @@ class ServerTools(unittest.TestCase):
                 if self.sent[-1][0] == "main_dsk1_take" and self.take_toggles:
                     self.dsk1_tbar = "0" if self.dsk1_tbar == "1" else "1"
                 sent_name = self.sent[-1][0]
+                if sent_name.endswith("_c_ai_start_calibration") and self.take_toggles:
+                    self.states[sent_name.replace("start_calibration", "calibration_state")] = "true"
+                if sent_name.endswith("_c_ai_stop_calibration") and self.take_toggles:
+                    self.states[sent_name.replace("stop_calibration", "calibration_state")] = "false"
                 if sent_name.startswith("v") and sent_name.endswith("_take") and self.take_toggles:
                     key = sent_name[:-len("_take")] + "_value"          # an M/E KEY toggles on take
                     self.states[key] = "0" if self.states.get(key) == "1" else "1"
@@ -501,6 +505,58 @@ class ServerTools(unittest.TestCase):
         self.assertIn("=== Switcher State ===", server._handle("get_switcher_state", {}))
         tools = {t.name: t for t in asyncio.run(server.list_tools())}
         self.assertIn("me", tools["get_switcher_state"].inputSchema["properties"])
+
+    # -- ai_calibration ---------------------------------------------------------------------
+    def test_ai_calibration_refused_without_an_airr_effect(self):
+        with self.assertRaisesRegex(ValueError, "no Vizion AI/R"):
+            server._handle("ai_calibration", {"me": 2, "action": "start"})
+        self.assertEqual(self.sent, [])
+
+    def test_ai_calibration_start_and_stop_are_read_back(self):
+        self.me_effects[2] = self.LIVESET
+        started = server._handle("ai_calibration", {"me": 2, "action": "start"})
+        self.assertEqual(self.sent, [("v2_c_ai_start_calibration", {})])
+        self.assertIn("Confirmed: calibrating", started)
+        self.assertIn("Talent in Front", started)          # the guide's order: train first
+        stopped = server._handle("ai_calibration", {"me": 2, "action": "stop"})
+        self.assertIn("Confirmed: not calibrating", stopped)
+
+    def test_ai_calibration_warns_when_state_does_not_change(self):
+        self.me_effects[2] = self.LIVESET
+        self.take_toggles = False
+        self.assertIn("WARNING", server._handle("ai_calibration", {"me": 2, "action": "start"}))
+
+    def test_ai_calibration_reset_needs_confirm(self):
+        self.me_effects[2] = self.LIVESET
+        with self.assertRaisesRegex(ValueError, "confirm"):
+            server._handle("ai_calibration", {"me": 2, "action": "reset"})
+        self.assertEqual(self.sent, [])
+        server._handle("ai_calibration", {"me": 2, "action": "reset", "confirm": True})
+        self.assertEqual(self.sent, [("v2_c_ai_reset_calibration", {})])
+
+    def test_ai_calibration_start_on_air_needs_confirm_but_stop_does_not(self):
+        self.me_effects[2] = self.LIVESET
+        self.tally["v2"] = (True, False)
+        with self.assertRaisesRegex(ValueError, "Main program"):
+            server._handle("ai_calibration", {"me": 2, "action": "start"})
+        self.assertEqual(self.sent, [])
+        self.assertIn("live", server._handle("ai_calibration", {"me": 2, "action": "start", "confirm": True}))
+        server._handle("ai_calibration", {"me": 2, "action": "stop"})
+        self.assertEqual([n for n, _ in self.sent], ["v2_c_ai_start_calibration", "v2_c_ai_stop_calibration"])
+
+    def test_ai_calibration_rejects_bad_action_and_missing_or_bad_me(self):
+        self.me_effects[2] = self.LIVESET
+        for args in ({"me": 2, "action": "train"}, {"action": "start"}, {"me": 9, "action": "start"}):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    server._handle("ai_calibration", args)
+        self.assertEqual(self.sent, [])
+
+    def test_ai_calibration_schema(self):
+        tool = {t.name: t for t in asyncio.run(server.list_tools())}["ai_calibration"]
+        self.assertEqual(set(tool.inputSchema["required"]), {"me", "action"})
+        self.assertEqual(tool.inputSchema["properties"]["action"]["enum"], ["start", "stop", "reset"])
+        self.assertEqual(tool.inputSchema["properties"]["confirm"]["type"], "boolean")
 
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut

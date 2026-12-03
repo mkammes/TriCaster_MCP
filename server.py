@@ -792,6 +792,25 @@ async def list_tools() -> list[Tool]:
             },
         ),
         Tool(
+            name="ai_calibration",
+            description=(
+                "Vizion AI/R camera training on an M/E that has the AI/R effect loaded: start, stop or reset "
+                "the calibration of the C-row camera. Train before enabling Talent in Front or placing inserts. "
+                "Reset discards the training and needs confirm=true; start/reset on an M/E that is on Main "
+                "program also need confirm=true. Talent in Front, Remove Background and insert opacity are "
+                "not controllable through the TriCaster API; use the TriCaster's own UI."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "me": ME_PROP,
+                    "action": {"type": "string", "enum": ["start", "stop", "reset"]},
+                    "confirm": {"type": "boolean", "description": "Required for reset, and for start/reset on air"},
+                },
+                "required": ["me", "action"],
+            },
+        ),
+        Tool(
             name="auto_transition",
             description=(
                 "Perform an Auto transition on the main switcher background layer "
@@ -1398,6 +1417,48 @@ def _handle(name: str, args: dict) -> str:
             index, label = _resolve_effect(args["effect"], prefix if me is not None else "main")
             resp = _send(f"{prefix}_background_select_index", str(index))
             return f"Transition effect '{label}' selected{where} (preset {index}). Response: {resp}"
+
+    if name == "ai_calibration":
+        me, action, confirm = args.get("me"), str(args.get("action", "")).lower(), bool(args.get("confirm", False))
+        if me is None:
+            raise ValueError("ai_calibration needs an M/E number ('me'). Nothing was sent.")
+        if action not in ("start", "stop", "reset"):
+            raise ValueError(f"Action must be start, stop or reset, not {args.get('action')!r}. Nothing was sent.")
+        prefix = _me_prefix(me)
+        if not _airr_loaded(me):
+            raise ValueError(
+                f"{_me_label(me)} has no Vizion AI/R effect loaded (its background effect is "
+                f"'{_me_effect(me) or 'none'}'), so there is nothing to calibrate. Nothing was sent."
+            )
+        if action == "reset" and not confirm:
+            raise ValueError(
+                "Reset throws away the camera training and it must be done again. Repeat with confirm=true "
+                "if you are sure. Nothing was sent."
+            )
+        if action in ("start", "reset") and not confirm and _feeds_main_program(me):
+            raise ValueError(
+                f"{_me_label(me)} is on Main program, so calibrating it would show on air. Repeat with "
+                "confirm=true if you are sure. Nothing was sent."
+            )
+        resp = _send(f"{prefix}_c_ai_{action}_calibration")
+        out = f"AI/R calibration {action} sent to {_me_label(me)}. Response: {resp}. "
+        if action in ("start", "stop"):
+            want = "true" if action == "start" else "false"
+            deadline = time.monotonic() + READBACK_TIMEOUT
+            while True:
+                time.sleep(READBACK_DELAY)
+                value = _state_value(f"{prefix}_c_ai_calibration_state")
+                if value == want or time.monotonic() >= deadline:
+                    break
+            if value == want:
+                out += "Confirmed: " + ("calibrating" if want == "true" else "not calibrating") + "."
+            else:
+                out += f"WARNING: calibration state reads {value!r} after {action}; check the unit before repeating."
+        if action == "start":
+            out += " Pan and zoom the camera through the scene, then stop. Train before enabling Talent in Front or placing inserts."
+        if action == "reset":
+            out += " The camera must be trained again before inserts will track."
+        return out + _live_note(me)
 
     if name == "set_me_row":
         me, row, source = args.get("me"), str(args.get("row", "")).lower(), args["source"]

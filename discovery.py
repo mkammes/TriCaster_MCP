@@ -141,6 +141,7 @@ def suggest(name: str, known, n: int = 3) -> list[str]:
 
 _DESTRUCTIVE = re.compile(r"(^|_)(delete|remove)(_|$)")
 _LAUNCHER = re.compile(r"(^|_)launch(_|$)")
+_RESETS_TRAINING = re.compile(r"(^|_)ai_reset_calibration$")
 
 
 def classify(name: str, sc: Shortcut | None) -> tuple[str, str]:
@@ -164,6 +165,8 @@ def classify(name: str, sc: Shortcut | None) -> tuple[str, str]:
         reasons.append("it is deprecated")
     if sc and sc.undocumented:
         reasons.append("it is undocumented")
+    if _RESETS_TRAINING.search(lowered):
+        reasons.append("it discards the Vizion AI/R camera calibration")
     if _DESTRUCTIVE.search(lowered):
         reasons.append("its name suggests it deletes or removes things")
     if reasons:

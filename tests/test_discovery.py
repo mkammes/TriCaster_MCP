@@ -107,6 +107,10 @@ class ShortcutsConfig(unittest.TestCase):
             self.assertTrue(why)
         self.assertEqual(d.classify("main_delete_compbin", None)[0], "confirm")
 
+    def test_classify_asks_for_confirmation_before_resetting_ai_calibration(self):
+        self.assertEqual(d.classify("v2_c_ai_reset_calibration", None)[0], "confirm")
+        self.assertEqual(d.classify("v2_c_ai_start_calibration", None)[0], "ok")
+
     def test_classify_lets_ordinary_shortcuts_through(self):
         self.assertEqual(d.classify("ddr1_play", self.sc["ddr1_play"]), ("ok", ""))
         self.assertEqual(d.classify("record_toggle", self.sc["record_toggle"]), ("ok", ""))
