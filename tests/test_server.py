@@ -54,6 +54,11 @@ EFFECTS = """<switcher_ui_effects><switcher name="main"><effect_bin>
   <effect4 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Non Additive Fade.trans" />
   <effect5 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Flash.trans" />
   <effect6 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Clouds.trans" />
+</effect_bin></switcher>
+<switcher name="v2"><effect_bin>
+  <effect1 effect="cut" /><effect2 effect="fade" />
+  <effect3 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Clouds.trans" />
+  <effect4 effect="C:\\ProgramData\\NewTek\\Effects\\Transitions\\Fades\\Flash.trans" />
 </effect_bin></switcher></switcher_ui_effects>"""
 
 
@@ -330,6 +335,63 @@ class ServerTools(unittest.TestCase):
     def test_main_switch_does_no_readback_or_tally_lookup(self):
         server._handle("switch_program", {"source": "input1"})
         self.assertFalse([c for c, _ in self.calls if "shortcut_states" in c or "key=tally" in c])
+
+    # -- transitions and effects on an M/E ----------------------------------------------
+    LIVESET = "C:\\ProgramData\\vizrt\\Effects\\LiveSets\\VizAR\\VizAR.liveset"
+
+    def test_auto_and_cut_me_send_v_prefix(self):
+        out_auto = server._handle("auto_transition", {"me": 2})
+        out_cut = server._handle("cut_transition", {"me": 2})
+        self.assertEqual(self.sent, [("v2_background_auto", {}), ("v2_background_take", {})])
+        self.assertIn("M/E 2", out_auto)
+        self.assertIn("M/E 2", out_cut)
+
+    def test_auto_notes_when_me_is_live(self):
+        self.tally["v2"] = (True, False)
+        self.assertIn("live", server._handle("auto_transition", {"me": 2}))
+
+    def test_is_effect_mode_follows_effect_path(self):
+        self.assertFalse(server._is_effect_mode(2))
+        self.me_effects[2] = self.LIVESET.replace(".liveset", ".LiveSet")
+        self.assertTrue(server._is_effect_mode(2))
+        self.assertEqual(server._me_effect(2), self.me_effects[2])
+
+    def test_auto_cut_and_effect_refused_in_effect_mode(self):
+        self.me_effects[2] = self.LIVESET
+        for tool, args in (("auto_transition", {}), ("cut_transition", {}), ("set_transition_effect", {"effect": "cut"})):
+            with self.subTest(tool=tool):
+                with self.assertRaisesRegex(ValueError, "[Ee]ffect mode"):
+                    server._handle(tool, dict(args, me=2))
+        self.assertEqual(self.sent, [])
+
+    def test_cut_effect_on_me_uses_that_prefix(self):
+        server._handle("set_transition_effect", {"effect": "cut", "me": 2})
+        self.assertEqual(self.sent, [("v2_background_select_fade", {}), ("v2_background_select_prev", {})])
+
+    def test_effect_by_name_uses_the_m_e_bin(self):
+        server._handle("set_transition_effect", {"effect": "clouds", "me": 2})   # first file effect in v2's bin
+        self.assertEqual(self.sent, [("v2_background_select_index", {"value": "1"})])
+
+    def test_list_transition_effects_uses_the_m_e_bin(self):
+        out = server._handle("list_transition_effects", {"me": 2})
+        self.assertIn("1. Clouds", out)
+        self.assertNotIn("Additive", out)
+
+    def test_fade_and_take_to_black_reject_me(self):
+        for tool in ("fade_to_black", "take_to_black"):
+            with self.subTest(tool=tool):
+                with self.assertRaisesRegex(ValueError, "Main-only"):
+                    server._handle(tool, {"me": 1})
+        self.assertEqual(self.sent, [])
+
+    def test_me_is_advertised_on_exactly_the_tools_that_accept_it(self):
+        tools = {t.name: t for t in asyncio.run(server.list_tools())}
+        with_me = {"switch_program", "switch_preview", "auto_transition", "cut_transition",
+                   "set_transition_effect", "list_transition_effects"}
+        for name in with_me:
+            self.assertIn("me", tools[name].inputSchema["properties"], name)
+        for name in ("fade_to_black", "take_to_black"):
+            self.assertNotIn("me", tools[name].inputSchema["properties"], name)
 
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut

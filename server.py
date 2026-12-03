@@ -446,10 +446,37 @@ def _live_note(me) -> str:
     return f" Note: M/E {me} is on Main program, so this change is live."
 
 
-def _file_effects() -> list[str]:
-    """File-based effects in the main switcher's effect bin, in order (excludes cut and fade)."""
+def _me_effect(me: int) -> str:
+    """Background effect path of M/E `me` (the `effect` attribute of its V input), or ''."""
+    root = ET.fromstring(dictionary("switcher"))
+    for el in root.iter("simulated_input"):
+        if el.get("simulated_input_number") == f"V{me}":
+            return el.get("effect", "") or ""
+    return ""
+
+
+def _is_effect_mode(me: int) -> bool:
+    """An M/E whose background is a LiveSet is in Effect mode: it has no A->B transition."""
+    return _me_effect(me).strip().lower().endswith(".liveset")
+
+
+def _refuse_in_effect_mode(me, what: str) -> None:
+    if me is not None and _is_effect_mode(me):
+        raise ValueError(
+            f"M/E {me} is in Effect mode (a LiveSet is loaded), which has no A to B transition, so {what} "
+            "is not available. Nothing was sent."
+        )
+
+
+def _main_only(args: dict, tool: str) -> None:
+    if args.get("me") is not None:
+        raise ValueError(f"{tool} is Main-only; M/Es have no fade to black. Nothing was sent.")
+
+
+def _file_effects(switcher: str = "main") -> list[str]:
+    """File-based effects in a switcher's effect bin ('main' or 'v1'..), in order (excludes cut and fade)."""
     root = ET.fromstring(dictionary("switcher_ui_effects"))
-    main = next((sw for sw in root.iter("switcher") if sw.get("name") == "main"), None)
+    main = next((sw for sw in root.iter("switcher") if sw.get("name") == switcher), None)
     bin_ = main.find("effect_bin") if main is not None else None
     if bin_ is None:
         raise ValueError("This TriCaster did not report a transition effects bin.")
@@ -461,9 +488,9 @@ def _effect_label(path: str) -> str:
     return re.split(r"[\\/]", path)[-1].rsplit(".", 1)[0]
 
 
-def _resolve_effect(query: str) -> tuple[int, str]:
+def _resolve_effect(query: str, switcher: str = "main") -> tuple[int, str]:
     """Match a name/path against the effect bin -> (1-based index for select_index, label)."""
-    paths = _file_effects()
+    paths = _file_effects(switcher)
     labels = [_effect_label(p) for p in paths]
     q = query.strip().lower()
     hits = [i for i, (p, l) in enumerate(zip(paths, labels)) if q in (p.lower(), l.lower(), l.lower() + ".trans")]
@@ -571,7 +598,7 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="list_transition_effects",
             description="List the transition effects in this unit's effect bin that set_transition_effect can select.",
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema={"type": "object", "properties": {"me": ME_PROP}, "required": []},
         ),
         Tool(
             name="get_capabilities",
@@ -673,17 +700,17 @@ async def list_tools() -> list[Tool]:
                 "Perform an Auto transition on the main switcher background layer "
                 "(takes Preview to Program using the current effect)."
             ),
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema={"type": "object", "properties": {"me": ME_PROP}, "required": []},
         ),
         Tool(
             name="cut_transition",
             description="Perform an instant Cut transition (Program ↔ Preview).",
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema={"type": "object", "properties": {"me": ME_PROP}, "required": []},
         ),
         Tool(
             name="set_transition_effect",
             description=(
-                "Set the active transition effect on the main background switcher: 'cut', "
+                "Set the active transition effect on the main background switcher (or on an M/E with `me`; not available while that M/E is in Effect mode): 'cut', "
                 "'fade'/'dissolve', or the name of a file-based effect in this unit's effect bin "
                 "(e.g. 'Flash', 'Clouds'). Use list_transition_effects to see what is available."
             ),
@@ -693,7 +720,8 @@ async def list_tools() -> list[Tool]:
                     "effect": {
                         "type": "string",
                         "description": "'cut', 'fade'/'dissolve', or an effect name from list_transition_effects",
-                    }
+                    },
+                    "me": ME_PROP,
                 },
                 "required": ["effect"],
             },
@@ -1169,7 +1197,7 @@ def _handle(name: str, args: dict) -> str:
         return _use_tricaster(args.get("unit"))
 
     if name == "list_transition_effects":
-        labels = [_effect_label(p) for p in _file_effects()]
+        labels = [_effect_label(p) for p in _file_effects(_me_prefix(args.get("me")))]
         return "Transition effects: cut, fade" + "".join(f"\n  {i}. {l}" for i, l in enumerate(labels, 1))
 
     if name == "get_system_info":
@@ -1230,30 +1258,44 @@ def _handle(name: str, args: dict) -> str:
                 + _row_readback(prefix, "b", source) + _live_note(me))
 
     if name == "auto_transition":
-        resp = _send("main_background_auto")
-        return f"Auto transition executed. Response: {resp}"
+        me = args.get("me")
+        prefix = _me_prefix(me)
+        _refuse_in_effect_mode(me, "an auto transition")
+        resp = _send(f"{prefix}_background_auto")
+        if me is None:
+            return f"Auto transition executed. Response: {resp}"
+        return f"{_me_label(me)} auto transition executed. Response: {resp}." + _live_note(me)
 
     if name == "cut_transition":
-        resp = _send("main_background_take")
-        return f"Cut transition executed. Response: {resp}"
+        me = args.get("me")
+        prefix = _me_prefix(me)
+        _refuse_in_effect_mode(me, "a cut")
+        resp = _send(f"{prefix}_background_take")
+        if me is None:
+            return f"Cut transition executed. Response: {resp}"
+        return f"{_me_label(me)} cut transition executed. Response: {resp}." + _live_note(me)
 
     if name == "set_transition_effect":
         effect = args["effect"].lower()
+        me = args.get("me")
+        prefix = _me_prefix(me)
+        _refuse_in_effect_mode(me, "choosing a transition effect")
+        where = "" if me is None else f" on {_me_label(me)}"
         if effect in ("fade", "dissolve"):
-            resp = _send("main_background_select_fade", "true")
-            return f"Transition effect set to fade/dissolve. Response: {resp}"
+            resp = _send(f"{prefix}_background_select_fade", "true")
+            return f"Transition effect set to fade/dissolve{where}. Response: {resp}"
         elif effect == "cut":
             # Verified on a Mini S (8-6): select_fade is a void shortcut that ignores its value, so
             # sending "false" does nothing. Cut is the preset just before fade: select fade first (a
             # known starting point), then step back one. Stepping back from cut stays on cut.
-            _send("main_background_select_fade")
-            resp = _send("main_background_select_prev")
-            return f"Transition effect set to cut. Response: {resp}"
+            _send(f"{prefix}_background_select_fade")
+            resp = _send(f"{prefix}_background_select_prev")
+            return f"Transition effect set to cut{where}. Response: {resp}"
         else:
             # File-based effect: look it up in this unit's effect bin and select that preset
-            index, label = _resolve_effect(args["effect"])
-            resp = _send("main_background_select_index", str(index))
-            return f"Transition effect '{label}' selected (preset {index}). Response: {resp}"
+            index, label = _resolve_effect(args["effect"], prefix if me is not None else "main")
+            resp = _send(f"{prefix}_background_select_index", str(index))
+            return f"Transition effect '{label}' selected{where} (preset {index}). Response: {resp}"
 
     # ── DSK ──────────────────────────────────────────────────────────────
     if name in ("dsk_on", "dsk_off"):
@@ -1309,10 +1351,12 @@ def _handle(name: str, args: dict) -> str:
 
     # ── Fade to Black ────────────────────────────────────────────────────
     if name == "fade_to_black":
+        _main_only(args, "fade_to_black")
         resp = _send("main_ftb_auto")
         return f"Fade to black executed. Response: {resp}"
 
     if name == "take_to_black":
+        _main_only(args, "take_to_black")
         resp = _send("main_ftb_take")
         return f"Take to black executed. Response: {resp}"
 
