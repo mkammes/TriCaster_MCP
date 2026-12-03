@@ -323,6 +323,34 @@ def _check_index(kind: str, n: int, available: list[str] | None) -> None:
         )
 
 
+ME_PROP = {
+    "type": "integer",
+    "minimum": 1,
+    "description": (
+        "M/E number (1 = M/E 1, which is V1). Omit to control the main switcher. "
+        "See get_capabilities for how many M/Es this unit has."
+    ),
+}
+
+
+def _me_prefix(me) -> str:
+    """Shortcut prefix for the main switcher (me=None) or M/E `me` (1-based). Rejects anything else."""
+    if me is None:
+        return "main"
+    if isinstance(me, bool) or not isinstance(me, int):
+        raise ValueError(f"'me' must be a whole number such as 2, not {me!r}. Nothing was sent.")
+    count = len((capabilities().get("switcher") or {}).get("virtual_inputs") or [])
+    if not count:
+        raise ValueError("This TriCaster did not report any M/Es. Nothing was sent.")
+    if not 1 <= me <= count:
+        raise ValueError(f"This TriCaster has {count} M/E(s); M/E {me} does not exist. Nothing was sent.")
+    return f"v{me}"
+
+
+def _me_label(me) -> str:
+    return "Main" if me is None else f"M/E {me}"
+
+
 def _dsk_slots(root: ET.Element) -> list[ET.Element]:
     """The main switcher's DSK layers. The switcher lists one trailing empty placeholder
     overlay that is not a DSK (a Mini S reports 3 slots for its 2 DSKs)."""

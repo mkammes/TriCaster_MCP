@@ -34,6 +34,17 @@ SHORTCUTS = """<shortcuts>
     <suffix name="_apply_zoom_to_comp" shortcut_type="bool"/>
   </group>
   <group><prefix name="ddr1"/><prefix name="ddr2"/><suffix name="_play"/></group>
+  <group>
+    <prefix name="main"/><prefix name="v1"/><prefix name="v2"/><prefix name="v3"/><prefix name="v4"/>
+    <suffix name="_a_row_named_input" shortcut_type="string"/><suffix name="_b_row_named_input" shortcut_type="string"/>
+    <suffix name="_c_row_named_input" shortcut_type="string"/><suffix name="_d_row_named_input" shortcut_type="string"/>
+    <suffix name="_background_auto" shortcut_type="bool"/><suffix name="_background_take" shortcut_type="void"/>
+    <suffix name="_background_select_fade" shortcut_type="void"/><suffix name="_background_select_prev" shortcut_type="void"/>
+    <suffix name="_background_select_index" shortcut_type="int"/>
+    <suffix name="_dsk1_take" shortcut_type="void"/><suffix name="_dsk1_auto" shortcut_type="bool"/>
+    <suffix name="_dsk2_take" shortcut_type="void"/><suffix name="_dsk2_auto" shortcut_type="bool"/>
+    <suffix name="_c_ai_start_calibration"/><suffix name="_c_ai_stop_calibration"/><suffix name="_c_ai_reset_calibration"/>
+  </group>
 </shortcuts>"""
 
 
@@ -51,14 +62,16 @@ VERSION = """<product_information><product_model>TCMINIS_SUB_SW</product_model>
 <machine_name>STUDIO-A</machine_name></product_information>"""
 
 
-def switcher_xml(dsk1_tbar="0"):
+def switcher_xml(dsk1_tbar="0", me_effects=None):
+    me_effects = me_effects or {}
+    vs = "".join(f'<simulated_input simulated_input_number="V{n}" effect="{me_effects.get(n, "")}"/>' for n in range(1, 5))
     return f"""<switcher_update>
   <switcher_overlays>
     <overlay z_order_position="0" source="DDR1"><tbar position="{dsk1_tbar}"/></overlay>
     <overlay z_order_position="1" source="DDR2"><tbar position="0"/></overlay>
     <overlay z_order_position="2" source=""><tbar position="0"/></overlay>
   </switcher_overlays>
-  <inputs><simulated_input simulated_input_number="DDR1"/><simulated_input simulated_input_number="DDR2"/></inputs>
+  <inputs><simulated_input simulated_input_number="DDR1"/><simulated_input simulated_input_number="DDR2"/>{vs}</inputs>
 </switcher_update>"""
 
 
@@ -80,6 +93,9 @@ class ServerTools(unittest.TestCase):
         self.take_toggles = True        # does main_dsk1_take really flip DSK1 on the "device"?
         self.unreachable = False
         self.ddr1_playing = "false"
+        self.states: dict[str, str] = {}                 # extra shortcut_states entries (name -> value)
+        self.tally: dict[str, tuple[bool, bool]] = {}    # tally name -> (on_pgm, on_prev)
+        self.me_effects: dict[int, str] = {}             # M/E number -> background effect path
         self.machine_name = "STUDIO-A"
         self._orig_get = server._get
         self._orig_delay = server.READBACK_DELAY
@@ -103,16 +119,24 @@ class ServerTools(unittest.TestCase):
                     self.dsk1_tbar = "0" if self.dsk1_tbar == "1" else "1"
                 return "Shortcut executed"
             if u.path == "/v1/dictionary" and q.get("key") == "switcher":
-                return switcher_xml(self.dsk1_tbar)
+                return switcher_xml(self.dsk1_tbar, self.me_effects)
             if u.path == "/v1/dictionary" and q.get("key") == "switcher_ui_effects":
                 return EFFECTS
             if u.path == "/v1/dictionary" and q.get("key") == "ddr_timecode":
                 return DDR_TIMECODE
             if u.path == "/v1/dictionary" and q.get("key") == "shortcut_states":
-                return (f'<shortcuts><shortcut name="ddr1_play" value="{self.ddr1_playing}"/>'
-                        f'<shortcut name="ddr1_stop" value="{"false" if self.ddr1_playing == "true" else "true"}"/>'
-                        '<shortcut name="ddr1_loop_mode_toggle" value="true"/>'
-                        '<shortcut name="ddr1_autoplay_mode_toggle" value="false"/></shortcuts>')
+                base = {
+                    "ddr1_play": self.ddr1_playing,
+                    "ddr1_stop": "false" if self.ddr1_playing == "true" else "true",
+                    "ddr1_loop_mode_toggle": "true",
+                    "ddr1_autoplay_mode_toggle": "false",
+                }
+                base.update(self.states)
+                return "<shortcuts>" + "".join(f'<shortcut name="{k}" value="{v}"/>' for k, v in base.items()) + "</shortcuts>"
+            if u.path == "/v1/dictionary" and q.get("key") == "tally":
+                return "<tally>" + "".join(
+                    f'<input name="{n}" on_pgm="{str(p).lower()}" on_prev="{str(v).lower()}"/>'
+                    for n, (p, v) in self.tally.items()) + "</tally>"
             if u.path == "/v1/dictionary" and q.get("key") == "macros_list":
                 return MACROS
             raise AssertionError(f"unexpected request {path}")
@@ -238,6 +262,29 @@ class ServerTools(unittest.TestCase):
     def test_macros_show_identifier(self):
         out = server._handle("list_macros", {})
         self.assertIn("DSK 1: Perform Take (id: 73a55266-eea1)", out)
+
+    # -- M/E argument ------------------------------------------------------------------
+    def test_me_prefix_accepts_valid(self):
+        self.assertEqual(server._me_prefix(None), "main")
+        self.assertEqual(server._me_prefix(2), "v2")
+        self.assertEqual(server._me_label(None), "Main")
+        self.assertEqual(server._me_label(3), "M/E 3")
+
+    def test_me_prefix_rejects_bad_values(self):
+        for bad in (0, -1, True, "2", 5, 2.0):     # the fixture unit has V1..V4
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    server._me_prefix(bad)
+
+    def test_me_prefix_follows_the_units_m_e_count(self):
+        caps = server.capabilities()
+        caps["switcher"]["virtual_inputs"] = ["V1", "V2"]
+        with self.assertRaisesRegex(ValueError, "2 M/E"):
+            server._me_prefix(3)
+
+    def test_main_unchanged_when_me_omitted(self):
+        server._handle("switch_program", {"source": "input1"})
+        self.assertEqual(self.sent, [("main_a_row_named_input", {"value": "input1"})])
 
     def test_cut_selects_fade_then_steps_back(self):
         # observed on a Mini S: select_fade ignores its value, and select_prev from fade lands on cut
