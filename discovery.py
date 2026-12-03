@@ -80,6 +80,9 @@ def parse_shortcuts_config(xml: str) -> dict[str, Shortcut]:
             name = el.get("name")
             if name:
                 out[name] = _make(name, el)
+            for inner in el.iter("shortcut"):  # a few shortcuts are defined inside another one
+                if inner is not el and inner.get("name"):
+                    out[inner.get("name")] = _make(inner.get("name"), inner)
         elif el.tag == "group":
             prefixes = [p for p in el if p.tag == "prefix"]
             suffixes = [s for s in el if s.tag in ("suffix", "shortcut")]
@@ -115,19 +118,54 @@ def parse_switcher(xml: str) -> dict:
         return sorted((n for n in names if re.fullmatch(pattern, n)), key=_natural_key)
 
     overlays = root.find("switcher_overlays")
+    slots = list(overlays) if overlays is not None else []
     return {
         "inputs": pick(physical, r"Input\d+"),
         "buffers": pick(physical, r"BFR\d+"),
         "ddrs": pick(simulated, r"DDR\d+"),
         "gfx": pick(simulated, r"GFX\d+"),
         "virtual_inputs": pick(simulated, r"V\d+"),
-        # main-switcher overlay slots (DSK layers); entries with no source still count
-        "overlay_slots": len(list(overlays)) if overlays is not None else 0,
+        # Raw overlay children. The last one is an empty placeholder (source=""), so it is not a DSK.
+        "overlay_slots": len(slots),
+        "dsk_layers": len(slots) - (1 if slots and not slots[-1].get("source") else 0),
         "all_physical": physical,
         "all_simulated": simulated,
     }
 
 
-def suggest(name: str, known, n: int = 5) -> list[str]:
-    """Closest known shortcut names, for 'did you mean' hints."""
-    return difflib.get_close_matches(name, list(known), n=n, cutoff=0.6)
+def suggest(name: str, known, n: int = 3) -> list[str]:
+    """Closest known shortcut names, for 'did you mean' hints. Similar is not equivalent:
+    callers must say so, because one of these could put something on air."""
+    return difflib.get_close_matches(name, list(known), n=n, cutoff=0.75)
+
+
+_DESTRUCTIVE = re.compile(r"(^|_)(delete|remove)(_|$)")
+_LAUNCHER = re.compile(r"(^|_)launch(_|$)")
+
+
+def classify(name: str, sc: Shortcut | None) -> tuple[str, str]:
+    """
+    How much to trust a raw, model-supplied shortcut name.
+
+      ("blocked", why)  can run programs on the TriCaster computer; never sent by this server
+      ("confirm", why)  undocumented/internal/deprecated or destructive; needs force=true
+      ("ok", "")        ordinary documented shortcut
+
+    This is a safety net against mistakes and prompt injection, not a security boundary:
+    the TriCaster HTTP API itself has no authentication.
+    """
+    lowered = name.lower()
+    if _LAUNCHER.search(lowered) or (sc and "command_line" in sc.arguments):
+        return "blocked", "it can launch programs on the TriCaster computer"
+    reasons = []
+    if sc and sc.internal_only:
+        reasons.append("it is internal-only")
+    if sc and sc.deprecated:
+        reasons.append("it is deprecated")
+    if sc and sc.undocumented:
+        reasons.append("it is undocumented")
+    if _DESTRUCTIVE.search(lowered):
+        reasons.append("its name suggests it deletes or removes things")
+    if reasons:
+        return "confirm", " and ".join(reasons)
+    return "ok", ""

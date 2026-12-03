@@ -24,6 +24,10 @@ import units
 TIMEOUT = 5
 DISCOVERY_TIMEOUT = 20  # shortcuts_config is ~250 KB
 CAPS_TTL_SECONDS = 300
+FAIL_TTL_SECONDS = 30       # after a failed discovery, don't retry for this long
+STALE_MAX_SECONDS = 3600    # serve an old good discovery for up to this long while a refresh fails
+STEP_TIMEOUTS = {"product": 4, "switcher": 6, "shortcuts": 12}  # seconds per discovery request
+READBACK_DELAY = 0.8        # let a take settle before reading the state back
 
 # Which TriCaster to talk to: TRICASTER_UNITS / TRICASTER_HOST, or what find_tricasters /
 # use_tricaster remembered. There is intentionally no built-in default address.
@@ -100,14 +104,20 @@ def datalink_get_all() -> str:
 # Finding and selecting TriCasters
 # ---------------------------------------------------------------------------
 
-def _probe(host: str, port: int = 80, timeout: float = 1.5) -> dict | None:
+def _clean(text, limit: int = 80) -> str:
+    """Text that came from a device and is shown to the model: no control chars, bounded length."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).strip()[:limit]
+
+
+def _probe(host: str, port: int = 80, timeout: float = 1.5, connect_timeout: float | None = None) -> dict | None:
     """Ask host:port who it is via /v1/version. None unless it identifies as a TriCaster."""
+    ct = timeout if connect_timeout is None else min(timeout, connect_timeout)
     try:
-        socket.create_connection((host, port), timeout=min(timeout, 0.6)).close()
+        socket.create_connection((host, port), timeout=ct).close()
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             conn.request("GET", "/v1/version", headers={"Connection": "close"})
-            body = conn.getresponse().read().decode("utf-8", errors="replace")
+            body = conn.getresponse().read(65536).decode("utf-8", errors="replace")  # bounded
         finally:
             conn.close()
         info = discovery.parse_version(body)
@@ -115,26 +125,46 @@ def _probe(host: str, port: int = 80, timeout: float = 1.5) -> dict | None:
         return None
     if "product_model" not in info:
         return None
-    return {"host": host, "port": port, **info}
+    return {"host": host, "port": port, **{k: _clean(v) for k, v in info.items()}}
 
 
 def _unit_label(info: dict) -> str:
     return info.get("machine_name") or info.get("product_name") or "tricaster"
 
 
+def _identity(info: dict) -> str | None:
+    """Who a unit says it is; remembered so a reassigned address is noticed."""
+    return info.get("machine_name") or info.get("product_id") or None
+
+
 def _find_tricasters(subnet: str | None) -> str:
-    nets = [ipaddress.ip_network(subnet, strict=False)] if subnet else units.local_networks()
-    if not nets:
-        raise ValueError("Could not work out this computer's network; pass subnet, e.g. '10.10.13.0/24'.")
-    found = units.scan(units.hosts_in(nets), lambda h: _probe(h))
+    skipped: list = []
+    if subnet:
+        net = ipaddress.ip_network(subnet, strict=False)
+        if net.version != 4:
+            raise ValueError("Only IPv4 subnets can be scanned.")
+        nets = [net]
+        hosts = units.hosts_in(nets)
+    else:
+        nets = units.local_networks()
+        if not nets:
+            raise ValueError("Could not work out this computer's network; pass subnet, e.g. '10.10.13.0/24'.")
+        hosts, skipped = units.budgeted_hosts(nets)
+        nets = [n for n in nets if n not in skipped]
+    found = units.scan(hosts, lambda h: _probe(h, connect_timeout=0.6))
     scanned = ", ".join(str(n) for n in nets)
+    note = (
+        f"\nNot scanned (too many addresses for one sweep): {', '.join(str(n) for n in skipped)}. "
+        "Pass subnet to scan one of them." if skipped else ""
+    )
     if not found:
-        return f"Scanned {scanned}: no TriCaster answered on port 80."
+        return f"Scanned {scanned}: no TriCaster answered on port 80." + note
     rows = []
     for info in found:
         name, host, port = registry.resolve(info["host"])
         if name is None:
             name = registry.add(_unit_label(info), host, port)
+            registry.set_identity(name, _identity(info))
         rows.append(
             f"{'*' if name == registry.active else ' '} {name:<22} {host:<15} "
             f"{info.get('product_name', '?')} {info.get('product_version', '?')}  "
@@ -143,7 +173,7 @@ def _find_tricasters(subnet: str | None) -> str:
     registry.save()
     return (
         f"Scanned {scanned}: {len(found)} TriCaster(s) found (* = selected)\n" + "\n".join(rows)
-        + "\n\nUse use_tricaster with a name to select one."
+        + note + "\n\nUse use_tricaster with a name to select one."
     )
 
 
@@ -151,11 +181,17 @@ def _use_tricaster(ref: str | None) -> str:
     if not ref:
         return registry.describe()
     name, host, port = registry.resolve(ref)
+    if not units.is_private_host(host):
+        raise ValueError(
+            f"Refusing {units._fmt(host, port)}: only private/LAN addresses can be used as a TriCaster. "
+            "Selection unchanged."
+        )
     info = _probe(host, port, timeout=TIMEOUT)
     if info is None:
         raise ValueError(f"No TriCaster answered at {units._fmt(host, port)}. Selection unchanged.")
     if name is None:
         name = registry.add(_unit_label(info), host, port)
+    registry.set_identity(name, _identity(info))  # an explicit selection re-baselines identity
     registry.select(name)
     return (
         f"Selected '{name}' at {units._fmt(host, port)}: {info.get('product_name', '?')} "
@@ -168,31 +204,40 @@ def _use_tricaster(ref: str | None) -> str:
 # Capability discovery (cached) and shortcut validation
 # ---------------------------------------------------------------------------
 
-_caps_cache: dict[tuple[str, int], dict] = {}  # (host, port) -> {"t": monotonic, "data": caps}
+_caps_cache: dict[tuple[str, int], dict] = {}  # (host, port) -> {"t": monotonic, "ok": bool, "data": caps}
 
 
 def capabilities(refresh: bool = False) -> dict:
     """
-    What the selected TriCaster is and has. Cached per unit for CAPS_TTL_SECONDS; only a
-    fully successful discovery is cached, so a transient failure is retried next call.
+    What the selected TriCaster is and has.
+
+    Cached per unit for CAPS_TTL_SECONDS. A failed discovery is remembered for
+    FAIL_TTL_SECONDS (so an unreachable unit costs one short timeout, not one per command),
+    and an earlier good discovery keeps being served for up to STALE_MAX_SECONDS while
+    refreshes fail. refresh=True always re-queries and never overwrites a good cache with
+    a failure.
 
     Keys: host, unit, product ({tag: text}), switcher (see discovery.parse_switcher),
     shortcuts ({name: Shortcut}), errors ([str]).
-    Raises units.NoUnitError (a ValueError) if no TriCaster is selected.
+    Raises units.NoUnitError if no TriCaster is selected, and ValueError if the address
+    now answers as a different unit than the one that was selected.
     """
     key = registry.target()
     hit = _caps_cache.get(key)
-    if not refresh and hit and time.monotonic() - hit["t"] < CAPS_TTL_SECONDS:
-        return hit["data"]
+    now = time.monotonic()
+    if not refresh and hit:
+        ttl = CAPS_TTL_SECONDS if hit.get("ok", True) else FAIL_TTL_SECONDS
+        if now - hit["t"] < ttl:
+            return hit["data"]
 
     caps: dict = {"host": units._fmt(*key), "unit": registry.active, "errors": []}
     steps = (
-        ("product", lambda: discovery.parse_version(_get("/v1/version", DISCOVERY_TIMEOUT))),
-        ("switcher", lambda: discovery.parse_switcher(_get("/v1/dictionary?key=switcher", DISCOVERY_TIMEOUT))),
+        ("product", lambda: discovery.parse_version(_get("/v1/version", STEP_TIMEOUTS["product"]))),
+        ("switcher", lambda: discovery.parse_switcher(_get("/v1/dictionary?key=switcher", STEP_TIMEOUTS["switcher"]))),
         (
             "shortcuts",
             lambda: discovery.parse_shortcuts_config(
-                _get("/v1/dictionary?key=shortcuts_config", DISCOVERY_TIMEOUT)
+                _get("/v1/dictionary?key=shortcuts_config", STEP_TIMEOUTS["shortcuts"])
             ),
         ),
     )
@@ -201,34 +246,50 @@ def capabilities(refresh: bool = False) -> dict:
             caps[step] = fn()
         except Exception as e:  # network or XML problems must not break control tools
             caps["errors"].append(f"{step}: {e}")
+    if "product" in caps:  # refuse (not swallow) a unit that is no longer who it was
+        p = caps["product"]
+        registry.check_identity(registry.active, p.get("machine_name") or p.get("product_id"))
+
     if not caps["errors"]:
-        _caps_cache[key] = {"t": time.monotonic(), "data": caps}
+        _caps_cache[key] = {"t": now, "ok": True, "data": caps}
+        return caps
+    if refresh:
+        return caps
+    if hit and hit.get("ok", True) and now - hit["t"] < STALE_MAX_SECONDS:
+        hit["t"] = now - CAPS_TTL_SECONDS + FAIL_TTL_SECONDS  # keep serving it; retry after FAIL_TTL
+        return hit["data"]
+    _caps_cache[key] = {"t": now, "ok": False, "data": caps}
     return caps
 
 
-def _check_shortcut(name: str) -> str | None:
+def _check_shortcut(name: str, caps: dict | None = None) -> str | None:
     """Return an error message if `name` is not a shortcut on this unit, else None.
-    If discovery is unavailable we do not block: the TriCaster is the authority."""
-    known = capabilities().get("shortcuts")
+    This is a typo guard. If discovery is unavailable we do not block: the TriCaster is the authority."""
+    caps = capabilities() if caps is None else caps
+    known = caps.get("shortcuts")
     if known is None or name in known:
         return None
-    product = capabilities().get("product", {})
+    product = caps.get("product", {})
     hints = discovery.suggest(name, known)
     msg = (
         f"'{name}' is not a shortcut on this TriCaster "
         f"({product.get('product_name', 'unknown model')} {product.get('product_version', '')}). "
     )
     if hints:
-        msg += f"Did you mean: {', '.join(hints)}? "
+        msg += (
+            f"Similar names: {', '.join(hints)}. These are NOT guaranteed to do the same thing: "
+            "check with list_shortcuts before using one. "
+        )
     return msg + "Nothing was sent."
 
 
 def _send(name: str, value: str | None = None, **kwargs) -> str:
     """Validate a shortcut against the unit's own shortcut list, then send it."""
-    err = _check_shortcut(name)
+    caps = capabilities()  # one discovery lookup per command
+    err = _check_shortcut(name, caps)
     if err:
         raise ValueError(err)
-    declared = (capabilities().get("shortcuts") or {}).get(name)
+    declared = (caps.get("shortcuts") or {}).get(name)
     if declared and declared.arguments and kwargs:
         bad = [k for k in kwargs if k not in declared.arguments]
         if bad:
@@ -260,20 +321,47 @@ def _check_index(kind: str, n: int, available: list[str] | None) -> None:
         )
 
 
-def _dsk_is_on(dsk: int) -> bool:
-    """On-air state of main-switcher overlay `dsk` (1-based) from the switcher dictionary."""
-    root = ET.fromstring(dictionary("switcher"))
+def _dsk_slots(root: ET.Element) -> list[ET.Element]:
+    """The main switcher's DSK layers. The switcher lists one trailing empty placeholder
+    overlay that is not a DSK (a Mini S reports 3 slots for its 2 DSKs)."""
     overlays = root.find("switcher_overlays")
     slots = list(overlays) if overlays is not None else []
+    return slots[:-1] if slots and not slots[-1].get("source") else slots
+
+
+def _check_dsk(dsk: int) -> None:
+    n = (capabilities().get("switcher") or {}).get("dsk_layers")
+    if n is not None and not 1 <= dsk <= n:
+        raise ValueError(f"This TriCaster has {n} DSK layer(s); DSK{dsk} does not exist. Nothing was sent.")
+
+
+def _dsk_is_on(dsk: int) -> bool:
+    """On-air state of main-switcher DSK `dsk` (1-based) from the switcher dictionary."""
+    slots = _dsk_slots(ET.fromstring(dictionary("switcher")))
     if not 1 <= dsk <= len(slots):
-        raise ValueError(f"DSK{dsk} not found: this switcher reports {len(slots)} DSK layers.")
+        raise ValueError(f"DSK{dsk} does not exist: this switcher has {len(slots)} DSK layer(s).")
     tbar = slots[dsk - 1].find("tbar")
     pos = float(tbar.get("position", "0")) if tbar is not None else 0.0
-    if pos <= 0.0:
+    if pos <= 0.01:
         return False
-    if pos >= 1.0:
+    if pos >= 0.99:
         return True
     raise ValueError(f"DSK{dsk} is mid-transition (T-bar at {pos:.0%}); try again in a moment.")
+
+
+def _dsk_readback(dsk: int, want_on: bool) -> str:
+    """After a take (a toggle), confirm the layer really changed, so a retry is an informed one."""
+    time.sleep(READBACK_DELAY)
+    try:
+        now_on = _dsk_is_on(dsk)
+    except ValueError as e:
+        return f"Read-back: {e}"
+    if now_on == want_on:
+        return f"Confirmed: DSK{dsk} is now {'on' if now_on else 'off'} air."
+    return (
+        f"WARNING: DSK{dsk} still reads {'on' if now_on else 'off'} air after the take. Check the output "
+        "before sending anything else; do not repeat the command blindly, it is a toggle."
+    )
 
 
 def _file_effects() -> list[str]:
@@ -339,7 +427,7 @@ def _describe_capabilities(caps: dict) -> str:
             f"Buffers ({len(sw['buffers'])}): {', '.join(sw['buffers']) or '-'}",
             f"DDRs: {', '.join(sw['ddrs']) or '-'}   GFX: {', '.join(sw['gfx']) or '-'}",
             f"Virtual inputs: {', '.join(sw['virtual_inputs']) or '-'}",
-            f"DSK layers on main switcher: {sw['overlay_slots']}",
+            f"DSK layers on main switcher: {sw['dsk_layers']}",
         ]
     if sc:
         documented = sum(1 for v in sc.values() if not v.undocumented and not v.internal_only)
@@ -959,6 +1047,16 @@ async def list_tools() -> list[Tool]:
 # Tool handlers
 # ---------------------------------------------------------------------------
 
+def _unit_footer(tool: str) -> str | None:
+    """Every reply says which TriCaster it went to, so a wrong selection is visible."""
+    if tool in ("find_tricasters", "use_tricaster"):
+        return None
+    try:
+        return f"[TriCaster: {registry.active} @ {units._fmt(*registry.target())}]"
+    except ValueError:
+        return None
+
+
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
@@ -966,8 +1064,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     except ValueError as e:  # validation failures: nothing was sent
         result = str(e)
     except Exception as e:
-        result = f"Error communicating with TriCaster: {e}"
-    return [TextContent(type="text", text=result)]
+        result = (
+            f"Error communicating with TriCaster: {e}. If this was a command, it may or may not have "
+            "been executed: check the state (for example get_tally) before retrying, because many "
+            "controls are toggles."
+        )
+    out = [TextContent(type="text", text=result)]
+    footer = _unit_footer(name)
+    if footer:
+        out.append(TextContent(type="text", text=footer))
+    return out
 
 
 def _handle(name: str, args: dict) -> str:
@@ -1057,13 +1163,21 @@ def _handle(name: str, args: dict) -> str:
     if name in ("dsk_on", "dsk_off"):
         dsk = args["dsk"]
         want_on = name == "dsk_on"
+        _check_dsk(dsk)
+        err = _check_shortcut(f"main_dsk{dsk}_take")  # validate BEFORE reading state, so no gap before the take
+        if err:
+            raise ValueError(err)
         if _dsk_is_on(dsk) == want_on:
             return f"DSK{dsk} is already {'on' if want_on else 'off'} air. Nothing sent."
         resp = _send(f"main_dsk{dsk}_take")
-        return f"DSK{dsk} {'brought on' if want_on else 'taken off'} air. Response: {resp}"
+        return (
+            f"DSK{dsk} {'brought on' if want_on else 'taken off'} air. Response: {resp}. "
+            + _dsk_readback(dsk, want_on)
+        )
 
     if name == "dsk_auto":
         dsk = args["dsk"]
+        _check_dsk(dsk)
         resp = _send(f"main_dsk{dsk}_auto")
         return f"DSK{dsk} auto transition. Response: {resp}"
 
@@ -1122,6 +1236,8 @@ def _handle(name: str, args: dict) -> str:
     if name == "set_audio_volume":
         channel = args["channel"]
         volume = args["volume"]
+        if not -100 <= volume <= 20:  # dB; a slip like 100 would be +100 dB
+            raise ValueError(f"Volume {volume} dB is outside the sane range -100..+20. Nothing was sent.")
         resp = _send(f"{channel}_volume", str(volume))
         return f"Channel '{channel}' volume set to {volume}. Response: {resp}"
 
@@ -1220,7 +1336,15 @@ def _handle(name: str, args: dict) -> str:
         reserved = {"name", "value"} & set(extra)
         if reserved:
             raise ValueError(f"params cannot contain {', '.join(sorted(reserved))}; use the top-level fields.")
-        extra = {k: v for k, v in extra.items()}
+        caps = capabilities()
+        level, why = discovery.classify(sc_name, (caps.get("shortcuts") or {}).get(sc_name))
+        if level == "blocked" and os.environ.get("TRICASTER_ALLOW_UNSAFE") != "1":
+            raise ValueError(f"'{sc_name}' is blocked: {why}. Nothing was sent.")
+        if level == "confirm" and not args.get("force"):
+            raise ValueError(
+                f"'{sc_name}' needs explicit confirmation: {why}. If you are sure, repeat with force=true. "
+                "Nothing was sent."
+            )
         resp = shortcut(sc_name, value, **extra) if args.get("force") else _send(sc_name, value, **extra)
         return f"Shortcut '{sc_name}' sent. Response: {resp}"
 

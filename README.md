@@ -145,7 +145,9 @@ Add an `"env"` section to the tricaster entry in `claude_desktop_config.json` (s
 }
 ```
 
-Switch between them with `use_tricaster`. If you list several units and don't set `TRICASTER_DEFAULT`, the server refuses to send anything until you pick one — control commands change what is on air, so it won't choose for you.
+Switch between them with `use_tricaster`. If you list several units and don't set `TRICASTER_DEFAULT`, the server refuses to send anything until you pick one for the first time — control commands change what is on air, so it won't choose for you. After that, your choice is remembered (see below), and **every reply ends with a `[TriCaster: name @ address]` line** so you can always see which unit a command went to.
+
+How the sources combine: if the environment names exactly one unit (`TRICASTER_HOST`, or a one-entry `TRICASTER_UNITS`), that unit is used. With several named units, a remembered selection is honoured, and `TRICASTER_DEFAULT` overrides it. A `TRICASTER_DEFAULT` that names no known unit is reported as an error instead of being silently ignored. Each unit's machine name is recorded the first time it is used; if that address later answers as a *different* machine (for example after a DHCP change), commands are refused until you re-select it with `use_tricaster`.
 
 ---
 
@@ -406,7 +408,7 @@ Once installed, Claude has access to the following tools for controlling your Tr
 | `get_dictionary` | Read any TriCaster state dictionary by key (returns raw XML) |
 | `get_datalink` | Get all current DataLink key/value pairs (live data fields like scores, lower-thirds) |
 | `set_datalink` | Set a DataLink key to a value (e.g. update a score or lower-third text) |
-| `send_shortcut` | Send any shortcut. The name is checked against the unit's own list first (with "did you mean" hints); `params` carries extra named arguments and `force` skips the check |
+| `send_shortcut` | Send any shortcut. The name is checked against the unit's own list first (with "did you mean" hints); `params` carries extra named arguments. Programs-launching shortcuts (`launch_exe` and similar) are always refused; undocumented, internal, deprecated or delete/remove shortcuts need `force=true`. This is a safety net against mistakes, not a security boundary |
 
 ### Audio channel names
 
@@ -434,6 +436,6 @@ Use `list_sources` to see all sources your TriCaster actually exposes. Typical n
 - Communicates over HTTP/1.0 using Python's stdlib `http.client` with `Connection: close`
 - No third-party HTTP library required — the only external dependency is `mcp`
 - The server runs as a local subprocess launched by Claude Desktop over stdio — no ports are opened on your computer
-- The TriCaster to control comes from `TRICASTER_UNITS` / `TRICASTER_HOST` / `TRICASTER_PORT`, or from `find_tricasters` / `use_tricaster` (remembered in `~/.tricaster_mcp.json`, overridable with `TRICASTER_STATE_FILE`). There is no hardcoded address. `find_tricasters` only probes `GET /v1/version` on port 80, and refuses ranges larger than a /22
-- On first use the server asks the TriCaster what it is (`/v1/version`, the `switcher` dictionary and `shortcuts_config`) and caches the answer for 5 minutes, so one server works across models and software versions. Every shortcut is validated against that list before it is sent. `shortcuts_config` is the software's catalog, not a list of installed hardware, so input/DDR/DSK counts come from the `switcher` dictionary.
+- The TriCaster to control comes from `TRICASTER_UNITS` / `TRICASTER_HOST` / `TRICASTER_PORT`, or from `find_tricasters` / `use_tricaster` (remembered in `~/.tricaster_mcp.json`, overridable with `TRICASTER_STATE_FILE`). There is no hardcoded address. `find_tricasters` only probes `GET /v1/version` on port 80, only on private networks, and refuses ranges larger than a /22 (the automatic scan skips networks that don't fit and says which). `use_tricaster` only accepts private/LAN addresses. Names shown to Claude from a unit are length-limited and stripped of control characters
+- On first use the server asks the TriCaster what it is (`/v1/version`, the `switcher` dictionary and `shortcuts_config`) and caches the answer for 5 minutes, so one server works across models and software versions. Shortcuts sent by the typed tools are checked against that list before they are sent, which catches typos and commands the unit's software doesn't have; it does not make an arbitrary shortcut safe, and the check is skipped if the unit can't be queried. `run_macro`, `set_datalink` and the read tools are not validated this way. `shortcuts_config` is the software's catalog, not a list of installed hardware, so input/DDR/DSK counts come from the `switcher` dictionary.
 - Offline tests (no TriCaster needed): `python -m unittest discover -s tests`
