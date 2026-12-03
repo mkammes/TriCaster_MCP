@@ -28,6 +28,7 @@ FAIL_TTL_SECONDS = 30       # after a failed discovery, don't retry for this lon
 STALE_MAX_SECONDS = 3600    # serve an old good discovery for up to this long while a refresh fails
 STEP_TIMEOUTS = {"product": 4, "switcher": 6, "shortcuts": 12}  # seconds per discovery request
 READBACK_DELAY = 0.5        # poll interval while waiting for a take to show up in the state
+Z_DELTA_SCALE = 100  # position_z_delta_value moves Z by -value/100 (measured on a Mini S)
 READBACK_TIMEOUT = 3.0  # give up waiting for a state change after this many seconds
 
 # Which TriCaster to talk to: TRICASTER_UNITS / TRICASTER_HOST, or what find_tricasters /
@@ -1328,8 +1329,13 @@ def _handle(name: str, args: dict) -> str:
 
     # ── Layer Z / apply-to-comp (8-6) ────────────────────────────────────
     if name == "set_layer_z":
-        suffix = "_position_z_delta_value" if args.get("relative") else "_position_z"
-        resp = _send(f"{args['target']}{suffix}", str(args["value"]))
+        if args.get("relative"):
+            # Observed on a Mini S (8-6): the delta shortcut moves Z by -0.01 x the value sent
+            # (sending 1 gave -0.01, -1 gave +0.01, 5 gave -0.05), so convert to real Z units.
+            sent = format(round(-args["value"] * Z_DELTA_SCALE, 6), "g")
+            resp = _send(f"{args['target']}_position_z_delta_value", sent)
+        else:
+            resp = _send(f"{args['target']}_position_z", str(args["value"]))
         verb = "moved by" if args.get("relative") else "set to"
         return f"Layer '{args['target']}' Z {verb} {args['value']}. Response: {resp}"
 

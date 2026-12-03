@@ -192,7 +192,7 @@ class ServerTools(unittest.TestCase):
         server._handle("set_layer_z", {"target": "main_dsk1", "value": 0.5})
         server._handle("set_layer_z", {"target": "main_dsk2", "value": -0.1, "relative": True})
         self.assertEqual(self.sent, [("main_dsk1_position_z", {"value": "0.5"}),
-                                     ("main_dsk2_position_z_delta_value", {"value": "-0.1"})])
+                                     ("main_dsk2_position_z_delta_value", {"value": "10"})])
 
     def test_layer_z_bad_target(self):
         with self.assertRaisesRegex(ValueError, "not a shortcut"):
